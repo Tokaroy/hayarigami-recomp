@@ -19,6 +19,7 @@ int wsys_probe_click(int where);
 // ---- what gfx_present.c provides the back end
 void gfx_window_mark_dirty(void);          // the window changed size: the next present rebuilds the swapchain
 void gfx_window_focus_changed(int in);     // the window gained (1) or lost (0) the focus
+void gfx_window_background(int bg);        // the app backgrounded (1) or foregrounded (0): SDL mobile events
 void gfx_window_closed(void);              // the player closed the window: saves, then ends the process
 void gfx_window_set_refresh(double hz);    // the refresh rate of the window's monitor, 0 unknown
 int gfx_cfg_fullscreen(void);              // HAYA_FULLSCREEN

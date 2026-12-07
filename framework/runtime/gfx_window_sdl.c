@@ -164,8 +164,19 @@ static void handle(const SDL_Event *e) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_SHOWN:      // task-switch return: the surface may have died with the old NativeWindow
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_MINIMIZED:  // marked so the return trip rebuilds even without a RESTORED event
+    case SDL_EVENT_WINDOW_HIDDEN:
         density_update();
         gfx_window_mark_dirty();
+        break;
+    case SDL_EVENT_DID_ENTER_BACKGROUND:   // Android task switch away: the OS may destroy the surface meanwhile
+        gfx_window_background(1);
+        break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND:
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        gfx_window_background(0);
         break;
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
@@ -190,6 +201,14 @@ static void window_main(void *arg) {
     g_window_tid = plat_thread_id();
     SDL_SetHint(SDL_HINT_APP_ID, "xc2-recomp");   // Wayland's app id: the desktop file and the taskbar match it
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+#ifdef __ANDROID__
+    // SDL picks the Activity orientation when video starts; without this the manifest's landscape request is
+    // replaced by SCREEN_ORIENTATION_FULL_USER and the game renders portrait inside a tall window.
+    SDL_SetHint("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
+    // The native overlay handles fingers (including multi-touch); synthesized one-mouse events would move the camera
+    // and duplicate the menu clicks.
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
     g_video_ok = SDL_Init(SDL_INIT_VIDEO);
     if (!g_video_ok) rt_log("gfx: SDL video init failed (%s)", SDL_GetError());
     // SDL's Vulkan queries need its Vulkan loader, which a window would load at creation: the instance and the device
@@ -257,7 +276,11 @@ static void open_window(void *arg) {
     note_applied();
     refresh_rate_update();
     if (cfg_get("HAYA_BACKGROUND_WINDOW")) rt_log("gfx: HAYA_BACKGROUND_WINDOW has no effect with SDL windows");
+#ifdef __ANDROID__
+    SDL_SetWindowFullscreen(g_win, true);   // ponytail: phones have no window chrome; always immersive
+#else
     if (gfx_cfg_fullscreen()) SDL_SetWindowFullscreen(g_win, true);
+#endif
     SDL_SyncWindow(g_win);
     input_sdl_window(g_win);
     open_ok = 1;

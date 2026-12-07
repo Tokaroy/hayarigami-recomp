@@ -186,6 +186,14 @@ int probe_window(void) {
         return fail("swapchain size after resize");
     }
     printf("probe-window: resized to %dx%d, presents still exact\n", w, h);
+
+    // Background/foreground: the first present remakes the native surface. This exercises the same recovery path on a
+    // desktop surface, including the absence of a present-thread self-drain, without needing a phone.
+    gfx_window_background(1);
+    gfx_window_background(0);
+    for (int i = 0; i < 10; i++)
+        if (present_and_check(&s, 0, FRAMES + 20 + i, &w, &h)) return fail("presents after surface recreation");
+    printf("probe-window: surface recreated after a background/foreground transition, presents still exact\n");
     vk_present_capture(0);
 
     // Vsync: count ticks between two tick edges about 5 s apart.

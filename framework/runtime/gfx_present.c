@@ -43,7 +43,10 @@ void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
 static VkSurfaceKHR g_surface;
 static volatile int32_t g_dirty;               // the window was resized; swapchain stale
 static volatile int32_t g_focused = 1;
+static volatile int32_t g_bg;   // SDL background (Android task switch): presents skip until the foreground event
+static volatile int32_t g_recreate;   // foreground transition: remake the native surface before the next present
 static volatile int32_t g_focus_msgs;
+static PlatRMutex g_pl;
 static PlatRMutex g_start_lock;       // gfx_window_start / vsync start
 static int g_started;
 
@@ -58,6 +61,23 @@ void gfx_window_focus_changed(int in) {
 
 // The window was closed: the process ends with it, as in MNG, once a save Commit still running in the background is
 // done.
+// The app moved to the background or back (SDL DID_ENTER_BACKGROUND / WILL_ENTER_FOREGROUND, mobile only):
+// while backgrounded the OS may destroy the surface, so presents skip and the foreground event rebuilds lazily.
+void gfx_window_background(int bg) {
+    // Serialize the state change with present_image and flip_locked: once this returns, no old-surface submit/flip
+    // can still be in flight. A pending flip is retained while backgrounded and discarded by surface recreation.
+    plat_rmutex_lock(&g_pl);
+    plat_xchg32(&g_bg, bg ? 1 : 0);
+    if (!bg) {
+        // Returning to the foreground always remakes the native surface: Android destroys the SurfaceView's
+        // ANativeWindow while the task is away, and neither SDL nor the driver reports SURFACE_LOST for it, so a
+        // stale surface keeps presenting every frame without an error into a buffer nothing composites (black).
+        plat_xchg32(&g_recreate, 1);
+        plat_xchg32(&g_dirty, 1);
+    }
+    plat_rmutex_unlock(&g_pl);
+}
+
 void gfx_window_closed(void) {
     rt_log("gfx: window closed; exiting");
     fs_save_flush();
@@ -90,7 +110,6 @@ void gfx_window_set_refresh(double hz) {
 double gfx_window_refresh_hz(void) { return plat_cas32(&g_rate_mhz, 0, 0) / 1000.0; }
 
 // ---- swapchain and present state (g_pl)
-static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
 static VkExtent2D g_sc_ext;
@@ -255,7 +274,7 @@ const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_go
 // Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
 // first; the device release drops it.
 static void flip_locked(void) {
-    if (!g_flip_on) return;
+    if (!g_flip_on || plat_cas32(&g_bg, 0, 0)) return;   // keep the semaphore consumer until surface recreation
     g_flip_on = 0;
     if (!g_sc) return;
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
@@ -265,7 +284,10 @@ static void flip_locked(void) {
     VkResult r = vk_fg_present(vk_ctx()->gfx_queue, &pi);   // the frame generation swapchain presents, else this does
     vk_queue_unlock();
     vk_device_fault_report(r);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR)
+        plat_xchg32(&g_dirty, 1);   // surface-lost rebuilds on the next present path, which remakes the surface
+    // SUBOPTIMAL is not a reason to rebuild: some Android drivers report it on every present, and rebaking the swapchain
+    // each frame (device idle included) starves the render and leaves the screen black.
 }
 
 static void free_capture(void) {
@@ -320,7 +342,7 @@ static int create_swapchain(void) {
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     int fg = vk_fg_wanted();
@@ -562,14 +584,30 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
 
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
+    if (plat_cas32(&g_bg, 0, 0)) return;   // backgrounded: no GPU work; the foreground event rebuilds lazily
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
+    if (plat_cas32(&g_bg, 0, 0)) goto out;   // the background event won the lock before this present
+    if (plat_cas32(&g_recreate, 0, 1)) {
+        rt_log("gfx: recreating the surface after returning to the foreground");
+        // No vk_present_drain here: on the present thread busy is already set, so draining waits for this call itself.
+        gfx_window_release_vk();   // vkDeviceWaitIdle inside retires the old surface's submitted work
+        gfx_window_start();
+        c = vk_ctx();
+        if (!g_sc) {
+            // A failed restart must not leave the lost surface armed for another retry.
+            gfx_window_release_vk();
+            goto out;
+        }
+    }
     flip_locked();
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
-    if (wsys_minimized() || !g_sc) goto out;
+    if (wsys_minimized() || !g_sc) {
+        goto out;
+    }
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
@@ -578,14 +616,30 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     uint32_t idx = 0;
     VkResult r = vk_fg_acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        plat_xchg32(&g_dirty, 1);
-        if (!create_swapchain()) goto out;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
+        int bg = plat_cas32(&g_bg, 0, 0);
+        if (!bg && r == VK_ERROR_SURFACE_LOST_KHR) {
+            // The window-system surface died (Android task switch): remake the surface + swapchain, not just the
+            // swapchain. Do not drain from present_main: its own busy flag would make that wait deadlock.
+            gfx_window_release_vk();
+            gfx_window_start();
+            c = vk_ctx();
+            slot = g_frame % FRAMES;   // release/start resets the frame slots and their synchronization objects
+            if (!g_sc) {
+                // A failed restart must not leave the lost surface armed for another retry.
+                gfx_window_release_vk();
+                goto out;
+            }
+        } else {
+            plat_xchg32(&g_dirty, 1);
+            if (bg) goto out;   // backgrounded between events: rebuild on return, skip now
+            if (!create_swapchain()) goto out;
+        }
+        if (!g_sc) goto out;
         r = vk_fg_acquire(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
-    if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
@@ -763,8 +817,6 @@ void gfx_window_release_vk(void) {
         g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
         menu_vk_release();
         vk_fsr_release();
-        vk_fsr3_release();
-        vk_dlss_release();
         free_capture();
         free_thumbs();
         for (int i = 0; i < FRAMES; i++) {

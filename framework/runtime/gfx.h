@@ -34,7 +34,7 @@ typedef struct {                                           // the translator's a
                                                            // img_format is Ryujinx TextureFormat
     uint8_t attr_type[32], frag_out_type[8];               // GFX_TYPE_*
     uint16_t local[3]; uint32_t shared_bytes;
-    uint8_t depth_minus_w;
+    uint8_t depth_minus_w;                                // vs: remap clip depth from [-w, w] to [0, w]
     uint8_t a2c_dither;                                    // fs: Maxwell's dithered alpha to coverage, in the shader
 } GfxShaderAnswers;
 typedef struct GfxShader GfxShader;                        // SPIR-V words + parsed reflection; owned by the cache
