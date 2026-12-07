@@ -87,8 +87,6 @@ static class SwshXlate
             Array32<AttributeType> attr = default; Array8<AttributeType> fout = default;
             if (_job["attr"] is JsonObject a) foreach (var kv in a) attr[int.Parse(kv.Key)] = Attr((string)kv.Value);
             if (_job["fout"] is JsonObject f) foreach (var kv in f) fout[int.Parse(kv.Key)] = Attr((string)kv.Value);
-            // Vulkan: VK_EXT_depth_clip_control handles NEAR_IS_MINUS_W, so the shader is never rewritten ("depth_minus_w" in a job is ignored).
-            const bool depthMinusW = false;
             // "early_fragment_tests": the fragment shader's NVN control byte +0x718 (the driver's early-Z-force, Ryujinx's
             // EarlyZForce); the SPIR-V then declares EarlyFragmentTests (MacNativeGames ae8f4f4).
             bool earlyZ = _job["early_fragment_tests"] is JsonValue ez && ez.TryGetValue<bool>(out bool eb) && eb;
@@ -96,10 +94,12 @@ static class SwshXlate
             // Ryujinx's EmitterContext then discards the uncovered pixels of its 2x2 pattern.
             bool a2c = _job["a2c_dither"] is JsonValue ad && ad.TryGetValue<bool>(out bool ab) && ab;
             return new GpuGraphicsState(earlyZ, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
-                a2c, a2c, false, depthMinusW, false, 1f, AlphaTestOp.Always, 0f, attr, false, fout, false,
+                a2c, a2c, false, RemapDepth, false, 1f, AlphaTestOp.Always, 0f, attr, false, fout, false,
                 false /* 不做 Y 取反 | no Y flip */, true /* 原点左上 | origin upper-left */, false);
         }
-        public bool QueryHostSupportsDepthClipControl() => true;
+        // Match the NVN depth convention in the final vertex stage when Vulkan cannot do it in the viewport.
+        bool RemapDepth => _job["remap_depth"] is JsonValue z && z.TryGetValue<bool>(out bool enabled) && enabled;
+        public bool QueryHostSupportsDepthClipControl() => !RemapDepth;
         // Vulkan: the ConstOffset / ConstOffsets image operands Ryujinx emits must be constants. A TLD4.PTP whose offsets
         // come from registers (agl_technique_pfx compute b940aa86, dfe7662f) otherwise becomes an OpConstantComposite over
         // computed ids, which spirv-val rejects; false makes TexturePass emulate only non-constant offsets.

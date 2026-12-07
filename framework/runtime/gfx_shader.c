@@ -38,6 +38,9 @@
 #include "gfx.h"
 #include "host.h"
 #include "platform/platform.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 #define CONTROL_SIZE 0x880
 #define CODE_SKIP 0x30                                     // graphics code starts after the first 0x30 bytes of the program
@@ -112,6 +115,11 @@ static struct {                                            // translations in fl
 #define PATH_CAP 1024                                  // bytes of a UTF-8 path
 static char cache_dir[PATH_CAP];
 static char xlate_exe[PATH_CAP];
+#ifdef __ANDROID__
+static int (*xlate_native)(const char *, const char *, char *, int);
+// ponytail: serialize calls into the shared translator until its concurrent use is verified.
+static PlatMutex xlate_native_lock = PLAT_MUTEX_INIT;
+#endif
 static uint8_t xlate_id[32];                               // translator identity (see the keys at the top)
 static int host_f64 = 1, host_set;                         // gfx_shader_set_host
 static uint32_t host_sbuf, host_sg[3] = {32, 32, 32}, host_gather;
@@ -164,10 +172,24 @@ static void xlate_identity(void) {
     char text[256] = "";
     const char *how = "HAYA_XLATE_ID";
     const char *id_env = cfg_get("HAYA_XLATE_ID");
+#ifdef __ANDROID__
+    void *lib = plat_lib_open(xlate_exe);
+    int (*identity)(char *, int) = (int (*)(char *, int))plat_lib_sym(lib, "xlate_identity_hex");
+    xlate_native = (int (*)(const char *, const char *, char *, int))plat_lib_sym(lib, "xlate_translate_json");
+    if (!xlate_native || !identity || identity(text, sizeof text) || !hex32(text, xlate_id)) {
+        xlate_native = NULL;
+        rt_log("gfx_shader: cannot load Android translator or read its identity (%s)", xlate_exe);
+        return;
+    }
+    how = "Android translator library";
+#endif
     if (id_env && *id_env && strlen(id_env) < sizeof text) {
+        how = "HAYA_XLATE_ID";
         strcpy(text, id_env);
         if (!hex32(text, xlate_id)) rt_sha256(text, strlen(text), xlate_id);
-    } else {
+    }
+#ifndef __ANDROID__
+    else {
         char p[PATH_CAP + 8];
         strcpy(p, xlate_exe);
         char *dot = strrchr(p, '.'), *sep = plat_last_sep(p);
@@ -184,6 +206,7 @@ static void xlate_identity(void) {
         }
         free(f);
     }
+#endif
     rt_log("gfx_shader: translator identity %02x%02x%02x%02x%02x%02x%02x%02x (%s)", xlate_id[0], xlate_id[1], xlate_id[2],
            xlate_id[3], xlate_id[4], xlate_id[5], xlate_id[6], xlate_id[7], how);
 }
@@ -194,6 +217,13 @@ static void use_preload_start(void);
 
 static void init_paths(void *param) {
     (void)param;
+#ifdef __ANDROID__
+    const char *xlate_cfg = cfg_get("HAYA_XLATE"), *cache_cfg = cfg_get("HAYA_SHADER_CACHE");
+    snprintf(xlate_exe, sizeof xlate_exe, "%s", xlate_cfg && *xlate_cfg ? xlate_cfg : "libhaya_xlate.so");
+    const char *files = SDL_GetAndroidInternalStoragePath();
+    if (cache_cfg && *cache_cfg && strlen(cache_cfg) < sizeof cache_dir) strcpy(cache_dir, cache_cfg);
+    else if (files && (size_t)snprintf(cache_dir, sizeof cache_dir, "%s/shader-cache", files) >= sizeof cache_dir) cache_dir[0] = 0;
+#else
     char exe[PATH_CAP], root[PATH_CAP] = "", exe_dir[PATH_CAP] = "";
     if (plat_exe_path(exe, sizeof exe)) {
         char *last = plat_last_sep(exe);
@@ -216,6 +246,7 @@ static void init_paths(void *param) {
     else if (root[0]) snprintf(xlate_exe, sizeof xlate_exe, "%s/build/xlate/haya_xlate" PLAT_EXE_SUFFIX, root);
     if (cache_cfg && *cache_cfg && strlen(cache_cfg) < sizeof cache_dir) strcpy(cache_dir, cache_cfg);
     else if (exe_dir[0]) snprintf(cache_dir, sizeof cache_dir, "%s/shader-cache", exe_dir);
+#endif
     xlate_identity();
     use_preload_start();
     return;
@@ -249,6 +280,7 @@ static void child_stop(Svc *v) {
     v->in_len = 0;
 }
 
+#ifndef __ANDROID__
 static int child_start(Svc *v) {
     paths();
     if (!xlate_exe[0] || !file_exists(xlate_exe)) {
@@ -264,9 +296,23 @@ static int child_start(Svc *v) {
     v->in_len = 0;
     return 1;
 }
+#endif
 
 // One line out, one line in (no newline in the reply). 0 when the pipe broke.
 static int child_exchange_raw(Svc *v, const char *line, char *reply, size_t reply_size) {
+#ifdef __ANDROID__
+    (void)v;
+    paths();
+    if (!xlate_native || !cache_dir[0]) return 0;
+    char error[LINE_MAX_LEN] = "translation failed";
+    plat_inc64(&n_requests);
+    plat_mutex_lock(&xlate_native_lock);
+    int status = xlate_native(line, cache_dir, error, sizeof error);
+    plat_mutex_unlock(&xlate_native_lock);
+    if (status) snprintf(reply, reply_size, "fail ? %s", error);
+    else snprintf(reply, reply_size, "ok ");
+    return 1;
+#else
     if (!v->child && !child_start(v)) return 0;
     plat_inc64(&n_requests);
     size_t n = strlen(line);
@@ -288,6 +334,7 @@ static int child_exchange_raw(Svc *v, const char *line, char *reply, size_t repl
         if (got <= 0) return 0;
         v->in_len += (size_t)got;
     }
+#endif
 }
 
 static int child_exchange(Svc *v, const char *line, char *reply, size_t reply_size) {
@@ -882,7 +929,7 @@ static int build_code_hash(int stage, const uint8_t *control, const uint8_t *cod
     return 1;
 }
 
-// The answers with everything outside the mask zeroed; the translator ignores depth_minus_w (Program.cs).
+// Zero unused resource slots. Depth remapping and alpha-to-coverage are explicit translation inputs.
 static void mask_answers(const GfxShaderAnswers *a, const UseMask *m, GfxShaderAnswers *o) {
     memset(o, 0, sizeof *o);
     if (!a) return;
@@ -894,6 +941,7 @@ static void mask_answers(const GfxShaderAnswers *a, const UseMask *m, GfxShaderA
         if (m->fouts >> i & 1) o->frag_out_type[i] = a->frag_out_type[i];
     memcpy(o->local, a->local, sizeof o->local);
     o->shared_bytes = a->shared_bytes;
+    o->depth_minus_w = a->depth_minus_w;
     o->a2c_dither = a->a2c_dither;
 }
 
@@ -993,6 +1041,7 @@ static size_t build_request(char *o0, const char *hex, const char *stage, const 
     // Maxwell dithers alpha to coverage on a single-sample target (docs/maxwell.md 5.7); Vulkan does not, so the
     // fragment shader discards the uncovered pixels of a 2x2 pattern itself (Ryujinx's alpha-to-coverage dither).
     if (!strcmp(stage, "ps") && a && a->a2c_dither) o += sprintf(o, ",\"a2c_dither\":true");
+    if (!strcmp(stage, "vs") && a && a->depth_minus_w) o += sprintf(o, ",\"remap_depth\":true");
     // Transform feedback outputs. Already part of the code hash (the whole control section).
     uint8_t xfb[GFX_XFB_WORDS];
     uint32_t xfb_stride = !strcmp(stage, "vs") ? gfx_shader_xfb(control, xfb) : 0;

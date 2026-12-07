@@ -3,7 +3,8 @@
 Copies tools/vendor/ryujinx to build/xlate/ryujinx, applies tools/xlate/patches/*.patch there (tools/vendor stays
 byte-identical; 0001-0004 are MNG's, 0005-0009 are ours), then runs `dotnet publish`. Needs the .NET 10 SDK, the MSVC build
 tools and vswhere.exe (docs/building.md). Run with .venv. On Linux it builds build/xlate/haya_xlate for linux-x64, which
-NativeAOT links with the system's clang (no MSVC); NativeAOT builds for the OS it runs on only.
+NativeAOT links with the system's clang (no MSVC). --target android-arm64 instead uses the .NET 11 Android workload
+to cross-compile libhaya_xlate.so, embedding its source identity for native callers (no MSVC).
 
 Next to the exe it writes haya_xlate.id: the translator identity, a sha256 over everything the build reads (this script,
 Program.cs, the csproj, the patches, the vendor tree). runtime/gfx_shader.c puts it into every shader cache key, so a
@@ -11,6 +12,7 @@ translator change re-keys the cache without a hand-made KEY_VERSION bump. --id-o
 (the caller vouches that the exe matches the sources).
 
   python tools/build_xlate.py [--id-only] [--out DIR]
+  python tools/build_xlate.py --target android-arm64 --out DIR [--android-sdk DIR] [--android-ndk DIR] [--java-sdk DIR]
 
 --out builds into DIR instead of build/xlate (a task build dir: xc2.exe takes the translator next to it).
 """
@@ -114,11 +116,14 @@ def prepare_sources() -> Path:
     return src
 
 
-def identity() -> str:
+def identity(target: str = "") -> str:
     """sha256 over the translator's inputs, in a fixed order: path and content hash of each file."""
     h = hashlib.sha256()
     files = [Path(__file__).resolve(), XLATE / "Program.cs", XLATE / "xc2_xlate.csproj",
              *sorted((XLATE / "patches").glob("*.patch"))]
+    if target:
+        h.update(f"target:{target}\n".encode())
+        files += [XLATE / "NativeExports.cs", XLATE / "haya_xlate_android.csproj"]
     for f in files:
         h.update(f"{f.name}\0{hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
     for rel, digest in tree_hashes(VENDOR).items():
@@ -126,8 +131,8 @@ def identity() -> str:
     return h.hexdigest()
 
 
-def write_identity(exe: Path) -> None:
-    ident = identity()
+def write_identity(exe: Path, ident: str | None = None) -> None:
+    ident = ident or identity()
     exe.with_suffix(".id").write_text(ident + "\n", encoding="ascii")
     print(f"translator identity {ident[:16]} -> {exe.with_suffix('.id')}")
 
@@ -136,22 +141,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--id-only", action="store_true", help="write haya_xlate.id for the exe already built")
     parser.add_argument("--out", type=Path, help="build directory instead of build/xlate")
+    parser.add_argument("--target", choices=["android-arm64"], help="build the Android NativeAOT shared library")
+    parser.add_argument("--android-sdk", type=Path, help="Android SDK directory (otherwise use workload discovery)")
+    parser.add_argument("--android-ndk", type=Path, help="Android NDK directory (otherwise use workload default)")
+    parser.add_argument("--java-sdk", type=Path, help="Java SDK directory (otherwise use workload discovery)")
     parser.add_argument("--llvm", type=Path, help="Linux: an LLVM directory whose bin/clang and lld link the exe")
     parser.add_argument("--sysroot", type=Path, help="Linux: link against this sysroot's glibc instead of the host's "
                                                      "(tools/make_release_linux.py)")
     a = parser.parse_args()
+    android = a.target == "android-arm64"
+    if android and a.id_only:
+        parser.error("--id-only cannot update the embedded Android identity; rebuild the library")
     if a.out:
         global BUILD
         BUILD = a.out.resolve()
+    elif android:
+        BUILD = ROOT / "build" / "xlate-android-arm64"
     if a.id_only:
         write_identity(BUILD / EXE)
         return
     started = time.time()
     dotnet = shutil.which("dotnet")
     if not dotnet:
-        sys.exit("missing: dotnet (.NET 10 SDK)")
+        sys.exit("missing: dotnet (.NET 11 + Android workload for Android, .NET 10 for desktop)")
     env = dict(os.environ)
-    if WIN:
+    if WIN and not android:
         if not (VSWHERE_DIR / "vswhere.exe").is_file() and not shutil.which("vswhere"):
             sys.exit(f"missing: vswhere.exe (expected in {VSWHERE_DIR}); NativeAOT cannot link without it")
         env["PATH"] = str(VSWHERE_DIR) + os.pathsep + env["PATH"]
@@ -161,14 +175,26 @@ def main() -> None:
     work = BUILD / "xlate"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    for name in ("Program.cs", "xc2_xlate.csproj"):
+    project = "haya_xlate_android.csproj" if android else "xc2_xlate.csproj"
+    for name in ("Program.cs", project, *(["NativeExports.cs"] if android else [])):
         shutil.copy2(XLATE / name, work / name)
+    ident = identity(a.target or "")
+    if android:
+        (work / "TranslatorIdentity.cs").write_text(
+            f'// Generated translator build identity.\ninternal static class TranslatorIdentity {{ internal const string Hex = "{ident}"; }}\n',
+            encoding="ascii")
     out = BUILD / "publish"
     shutil.rmtree(out, ignore_errors=True)
     cmd = [
-        dotnet, "publish", str(work / "xc2_xlate.csproj"), "-c", "Release", "-r", "win-x64" if WIN else "linux-x64",
+        dotnet, "publish", str(work / project), "-c", "Release", "-r", a.target or ("win-x64" if WIN else "linux-x64"),
         "-p:PublishAot=true", "-p:InvariantGlobalization=true", f"-p:RyuSrc={src}", "-o", str(out),
     ]
+    if android:
+        cmd += ["-p:UseArtifactsOutput=true", f"-p:ArtifactsPath={BUILD / 'artifacts'}", "-p:ArtifactsPivots=android-arm64",
+                "-p:UseSharedCompilation=false", "-nr:false"]
+        for name, value in (("AndroidSdkDirectory", a.android_sdk), ("AndroidNdkDirectory", a.android_ndk), ("JavaSdkDirectory", a.java_sdk)):
+            if value:
+                cmd.append(f"-p:{name}={value.resolve()}")
     if a.llvm:
         env["PATH"] = str(a.llvm.resolve() / "bin") + os.pathsep + env["PATH"]
         cmd += ["-p:CppCompilerAndLinker=clang", "-p:LinkerFlavor=lld"]
@@ -176,9 +202,12 @@ def main() -> None:
         cmd.append(f"-p:SysRoot={a.sysroot.resolve()}")
     if subprocess.run(cmd, env=env).returncode != 0:
         sys.exit("dotnet publish failed")
-    exe = BUILD / EXE
-    shutil.copy2(out / EXE, exe)
-    write_identity(exe)
+    if identity(a.target or "") != ident:
+        sys.exit("translator sources changed during the build; rebuild before publishing")
+    exe = BUILD / ("libhaya_xlate.so" if android else EXE)
+    source = BUILD / "artifacts/bin/haya_xlate_android/android-arm64/native/libhaya_xlate.so" if android else out / ("xc2_xlate" + exe.suffix)
+    shutil.copy2(source, exe)
+    write_identity(exe, ident)
     print(f"built {exe} ({exe.stat().st_size / 1e6:.1f} MB) in {time.time() - started:.0f} s")
 
 
