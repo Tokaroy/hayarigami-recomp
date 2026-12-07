@@ -88,8 +88,8 @@ export XC2_INPUT_FORCE=1          # 窗口拿不到前台时也要能按键
 ```
 
 - 重新构建：`bash tools/build_haya.sh > build/v0/build.log 2>&1`（约 1 分钟，改了几个文件就只重编那些）。
-- 按键（`framework/runtime/input_map.c` 默认表）：**E = A**、空格 = X、左 Shift = B、Z/F = ZR、Q = L、R = R、
-  WASD = 左摇杆、方向键 = 右摇杆、1/2/3/4 = 十字键、Tab = +、M = −。
+- 按键（`framework/runtime/input_map.c` 默认表，DEFAULT_KEY_COUNT=27）：**Space/Enter/E/左鼠标 = A（确认/推进）**、左 Shift/Backspace = B（取消，Esc 留给菜单）、WASD = 左摇杆、方向键 = 十字键、右鼠/Z = ZL、F/X = ZR、Q = L、R = R、
+  LCtrl = 左棒按压、ЕР/C = 右棒按压、1/2/3/4 = 十字键、M = −（Minus）。Tab 未绑定，Plus 未绑定。
 - 调试开关：`XC2_MOVIE_STUB=0` 关影片 stub、`XC2_DRAW_ONLY=<first>:<last>` 只画本帧第几个 draw（查分层用它）、
   `XC2_AUDIO_STATS=1` 打音频峰值、`XC2_TRACE=audio` 打电平表、`XC2_DUMP=<frame>` + `XC2_DUMP_DIR` 落帧取证。
 
@@ -181,7 +181,7 @@ export XC2_INPUT_FORCE=1          # 窗口拿不到前台时也要能按键
 ## 输入踩坑（省得重踩）
 
 - PostMessage 发键**永远没用**：`framework/runtime/input_win.c:203` 用 `GetAsyncKeyState` 读真实键态，只认 `keybd_event`。
-- 定稿键位（`input_map.c:16-23`）：确认=E（B_A），取消=LShift（B_B），菜单=方向键，Plus=Tab。Enter 没绑定，之前全打空。
+- 定稿键位（`input_map.c:16-23`，DEFAULT_KEY_COUNT=27）：确认=Space/Enter/E/左鼠标（B_A），取消=LShift/Backspace（B_B），WASD=左摇杆，方向键=十字键，ZL=右鼠/Z，ZR=F/X，Plus/Tab 均未绑定，Esc 留给菜单。
 - `_tap_seq.ps1` 自带 AppActivate 聚焦，`_tap1.ps1` 不带——键发丢 90% 是窗口没聚焦。
 - `_one.sh` 的 TAPS 为空=不按键；游戏无操作会自动播 attract（标题→launcher 轮播→第 1 作片头），别再跟定时器搏斗。
 - 一次只留一个 haya 进程：job_kill 杀不掉游戏本体，残留的旧进程会抢走截图与按键（今晚被坑两次）。
