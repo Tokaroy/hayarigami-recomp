@@ -26,11 +26,14 @@
 // periods late is dropped if the next one is due too, so the picture keeps time with the movie's sound.
 // HAYA_MOVIE_PACE=0 hands every decoded frame over at the next present; HAYA_MOVIE_HOST=0 leaves every decoder to the
 // library (which aborts at the first movie).
+#ifndef __ANDROID__
 #include <emmintrin.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef __ANDROID__
 #include <vpx/vp8dx.h>
 #include <vpx/vpx_decoder.h>
 
@@ -44,6 +47,11 @@
 // CLSID_CMSH264DecoderMFT ({62CE7E72-4C71-4D20-B15D-452831A87D9D}, verified in HKCR), defined here: the GUID is absent from
 // libmfuuid.a (which holds only the older CLSID_MSH264DecoderMFT).
 static const GUID MF_CLSID_H264_DECODER = { 0x62ce7e72, 0x4c71, 0x4d20, { 0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d } };
+
+#endif
+#ifdef __ANDROID__
+#include "movie_android.h"
+#endif
 
 #include "cfg.h"
 #include "host.h"
@@ -80,9 +88,19 @@ typedef struct {
     int stub, stub_fed;
     unsigned long long fed_in;               // video packets handed to the worker                       // no decoder: consume input, answer end of stream (see stub_on)
     uint64_t events;                         // guest DecoderEvents *: EventType * per MOVIE_EV_*
+#ifdef __ANDROID__
+    MovieAndroid mc;
+    int mc_live, mc_active, mc_done, mc_broken, mc_paused, mc_eos_pending;
+    int64_t mc_eos_pts;
+    uint8_t *mc_packet;
+    size_t mc_packet_len;
+    int mc_prepared;
+    int mc_aac_rate, mc_aac_ch, mc_aac_freq_idx, mc_aac_smc_done; // worker-owned until quiesced
+#else
     vpx_codec_ctx_t vpx;
     int vpx_live;
     IMFTransform *mf;
+#endif
     int mf_live, mf_is_avc, mf_ready, mf_broken, mf_have_sps, mf_have_pps, mf_pre, mf_thread_init, mf_warned;
     int aac_live, aac_ready, aac_broken, mf_is_aac, aac_thread_init, aac_smc_done;
     uint8_t *aac_pbuf; size_t aac_pbuf_len, aac_pbuf_pos;
@@ -238,6 +256,7 @@ static void fire(Cpu *c, const Signals *s) {
 
 static int frame_bytes(const Movie *m) { return m->mf_is_aac ? 32768 : m->w * m->h + (m->w / 2) * (m->h / 2) * 2; }
 
+#ifndef __ANDROID__
 // I420 (libvpx) -> packed NV12: Y rows, then rows of interleaved U, V.
 static void to_nv12(const vpx_image_t *img, uint8_t *dst, int w, int h) {
     for (int y = 0; y < h; y++)
@@ -260,6 +279,8 @@ static void to_nv12(const vpx_image_t *img, uint8_t *dst, int w, int h) {
         }
     }
 }
+
+#endif
 
 static int free_out(const Movie *m) {
     for (int i = 0; i < OUT_BUFS; i++)
@@ -293,7 +314,9 @@ static void push_decoded(Movie *m, int slot, unsigned flags, int64_t time, int b
 static const int aac_freq_table[13] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
 static int aac_in_logged;
 #define AAC_IN_CAP 12
+#ifndef __ANDROID__
 static void mf_startup(void);
+#endif
 static int aac_freq_idx(int rate) {
     int best = 3, bd = 0x7fffffff;
     for (int i = 0; i < 13; i++) { int d = rate - aac_freq_table[i]; if (d < 0) d = -d; if (d < bd) { bd = d; best = i; } }
@@ -309,6 +332,63 @@ static int aac_get(AacBits *b, int n) {
     }
     return (int)v;
 }
+#ifdef __ANDROID__
+// One LOAS AudioMuxElement per input. No bare-LATM heuristic: raw AAC can start with the same bits.
+// ponytail: AAC-LC/version 0, one stream/subframe, no otherData/CRC; extend only for observed inputs.
+static int aac_prepare(Movie *m, const uint8_t *d, size_t n) {
+    int loas = n >= 2 && d[0] == 0x56 && (d[1] & 0xe0) == 0xe0;
+    int fi = m->mc_aac_freq_idx, ch = m->mc_aac_ch;
+    AacBits b = { d, d + n, 0 };
+    size_t len = n;
+    if (loas) {
+        if (n < 3 || n - 3 != (((size_t)(d[1] & 31) << 8) | d[2])) return 0;
+        b.p += 3;
+        int same = aac_get(&b, 1);
+        if (same < 0 || (same && !m->mc_aac_smc_done)) return 0;
+        if (!same) {
+            if (aac_get(&b, 1) != 0 || // audioMuxVersion
+                aac_get(&b, 1) != 1 || // allStreamsSameTimeFraming
+                aac_get(&b, 6) != 0 || // numSubFrames
+                aac_get(&b, 4) != 0 || // numProgram
+                aac_get(&b, 3) != 0 || // numLayer (first stream has no useSameConfig bit)
+                aac_get(&b, 5) != 2) return 0; // AudioSpecificConfig: AAC-LC
+            fi = aac_get(&b, 4);
+            int cfg = aac_get(&b, 4);
+            if (fi < 0 || fi > 12 || cfg < 1 || cfg > 7 ||
+                aac_get(&b, 3) != 0 || // GASpecificConfig: 1024 samples, no core dependency/extension
+                aac_get(&b, 3) != 0 || // frameLengthType
+                aac_get(&b, 8) < 0 ||  // latmBufferFullness
+                aac_get(&b, 1) != 0 || // otherDataPresent
+                aac_get(&b, 1) != 0) return 0; // crcCheckPresent
+            ch = cfg == 7 ? 8 : cfg;
+            // A running decoder keeps its original ASC; changed streams require Configure.
+            if (m->mc_live && (fi != m->mc_aac_freq_idx || ch != m->mc_aac_ch)) return 0;
+        }
+        len = 0;
+        int part;
+        do {
+            part = aac_get(&b, 8);
+            if (part < 0) return 0;
+            len += (unsigned)part;
+        } while (part == 255);
+        size_t bits = (size_t)(b.end - b.p) * 8 - b.bit;
+        if (!len || len > bits / 8 || bits - len * 8 >= 8) return 0;
+    }
+    if (!len) return 0;
+    uint8_t *packet = malloc(len);
+    if (!packet) return 0;
+    if (!loas) memcpy(packet, d, len);
+    else {
+        for (size_t i = 0; i < len; i++) packet[i] = (uint8_t)aac_get(&b, 8);
+        // LOAS byte alignment contributes only zero padding, not another access unit.
+        if (b.bit && aac_get(&b, 8 - b.bit) != 0) { free(packet); return 0; }
+        m->mc_aac_freq_idx = fi; m->mc_aac_rate = aac_freq_table[fi]; m->mc_aac_ch = ch;
+        m->mc_aac_smc_done = 1;
+    }
+    m->mc_packet = packet; m->mc_packet_len = len;
+    return 1;
+}
+#else
 static int aac_loas(const uint8_t *d, size_t n, const uint8_t **pay, size_t *paylen) {
     if (n < 3 || d[0] != 0x56 || (d[1] & 0xF0) != 0xE0) return 0;
     size_t len = ((size_t)(d[1] & 0x1F) << 8) | d[2];
@@ -608,7 +688,9 @@ static IMFMediaType *mf_make_out(int w, int h) {
     if (SUCCEEDED(hr)) hr = t->lpVtbl->SetUINT32(t, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (FAILED(hr)) { t->lpVtbl->Release(t); return NULL; }
     return t;
-}static void mf_collect_seq(Movie *m, const uint8_t *d, size_t n) {
+}
+#endif
+static void mf_collect_seq(Movie *m, const uint8_t *d, size_t n) {
     // Annex B walk: stash the first SPS (type 7) and PPS (type 8), each with a 4-byte start code, for the MFT's
     // sequence header. A packet holds only a handful of NALs; beyond 64 start codes the rest is ignored.
     size_t offs[64];
@@ -643,7 +725,9 @@ static IMFMediaType *mf_make_out(int w, int h) {
         if (type == 7) m->mf_have_sps = 1;
         else m->mf_have_pps = 1;
     }
-}static int mf_set_output(Movie *m) {
+}
+#ifndef __ANDROID__
+static int mf_set_output(Movie *m) {
     // The decoder fixes its own output geometry (a 1080-line stream comes back as 1920x1088 and is cropped on
     // display), so the configured size is only a preference. Take the first NV12 type it offers and remember the
     // size it chose, because the copy-out below needs the coded height, not the visible one.
@@ -843,6 +927,7 @@ static HRESULT mf_out(Movie *m, uint8_t *dst, int w, int h, int *got) {
     }
     return S_OK;
 }
+#endif
 // The avcC record of the movie the game has open. Configure's MediaData is not readable from the host (its concrete
 // type is not NnMediaData here), and this title's samples carry SEI and IDR slices only, so the SPS/PPS come from the
 // container: the fs layer reports every .mp4 it opens, and the first of those with a readable avcC seeds the next AVC
@@ -916,6 +1001,7 @@ static int mf_hint_avc(Movie *m) {
     return 1;
 }
 
+#ifndef __ANDROID__
 static int vpx_open(Movie *m) {
     vpx_codec_dec_cfg_t cfg = {.threads = VPX_THREADS, .w = (unsigned)m->w, .h = (unsigned)m->h};
     if (vpx_codec_dec_init(&m->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
@@ -1054,10 +1140,128 @@ static void worker(void *arg) {
     return;
 }
 
+#endif
+
+#ifdef __ANDROID__
+// Submit and drain independently: a codec can accept several packets before its first output.
+static void worker(void *arg) {
+    Movie *m = arg;
+    plat_mutex_lock(&m->mu);
+    for (;;) {
+        while (!m->quit && (!m->started || !m->configured || m->mc_paused || m->mc_broken ||
+               (!m->npending && !(m->mc_active && !m->mc_done && free_out(m) >= 0) && !m->mc_eos_pending)))
+            plat_cond_wait(&m->work, &m->mu);
+        if (m->quit) break;
+        if (m->mc_eos_pending) {
+            int slot = free_out(m);
+            if (slot < 0) { plat_cond_wait(&m->work, &m->mu); continue; }
+            if (m->mf_is_aac) {
+                m->out_held[slot] = 1; m->out_bytes[slot] = 0;
+                m->ready[m->nready++] = (Ready){slot, MOVIE_FLAG_EOS, m->mc_eos_pts};
+                m->st.handed++;
+                m->owed |= 1u << MOVIE_EV_OUTPUT;
+            } else push_decoded(m, slot, MOVIE_FLAG_EOS, m->mc_eos_pts, 0);
+            m->mc_eos_pending = 0;
+            continue;
+        }
+        if (m->eos_in && m->npending) {
+            m->in_free[m->nin_free++] = m->pending[0].index;
+            memmove(m->pending, m->pending + 1, (size_t)--m->npending * sizeof *m->pending);
+            m->owed |= 1u << MOVIE_EV_INPUT;
+            continue;
+        }
+        int have = m->npending > 0 && !m->eos_in;
+        Pending p = have ? m->pending[0] : (Pending){0};
+        int slot = m->mc_live && m->mc_active && !m->mc_done ? free_out(m) : -1;
+        if (slot >= 0) m->out_held[slot] = 1;
+        uint64_t gen = m->gen, begin = kern_now_ns();
+        int submitted = 0, result = 0, bytes = 0, failed = 0;
+        int64_t pts = 0;
+        unsigned flags = 0;
+        m->busy = 1;
+        plat_mutex_unlock(&m->mu);
+        if (have) {
+            const uint8_t *data = m->in[p.index] + p.offset;
+            size_t n = (size_t)p.size;
+            if (!m->mc_prepared) {
+                if (m->mf_is_aac && n) {
+                    if (!aac_prepare(m, data, n)) failed = 1;
+                }
+                if (m->mf_is_avc && n) mf_collect_seq(m, data, n);
+                m->mc_prepared = !failed;
+            }
+            if (!failed && !m->mc_live) {
+                int cfg = m->mc_aac_ch == 8 ? 7 : m->mc_aac_ch;
+                uint8_t asc[2] = {(uint8_t)((2 << 3) | (m->mc_aac_freq_idx >> 1)),
+                                  (uint8_t)((m->mc_aac_freq_idx << 7) | (cfg << 3))};
+                const void *csd = m->mf_is_aac ? asc : m->mf_seq;
+                size_t csd_len = m->mf_is_aac ? sizeof asc : m->mf_seq_len;
+                const char *mime = m->mf_is_aac ? "audio/mp4a-latm" : m->mf_is_avc ? "video/avc" : "video/x-vnd.on2.vp9";
+                m->mc_live = mc_open(&m->mc, mime, m->w, m->h, m->mc_aac_rate, m->mc_aac_ch, csd, csd_len);
+                failed = !m->mc_live;
+            }
+            if (!failed) {
+                if (m->mf_is_aac && n) { data = m->mc_packet; n = m->mc_packet_len; }
+                submitted = mc_submit(&m->mc, data, n, p.time, p.flags);
+                failed = submitted < 0;
+            }
+        }
+        if (!failed && slot >= 0) {
+            result = mc_read(&m->mc, m->out[slot], (size_t)frame_bytes(m), &bytes, &pts, &flags);
+            failed = result < 0;
+        }
+        uint64_t dt = kern_now_ns() - begin;
+        plat_mutex_lock(&m->mu);
+        m->busy = 0;
+        plat_cond_broadcast(&m->idle);
+        if (m->gen != gen) continue; // quiesce owns queue and codec cleanup
+        m->st.decode_ns += dt;
+        if (dt > m->st.max_ns) m->st.max_ns = dt;
+        if (submitted > 0) {
+            memmove(m->pending, m->pending + 1, (size_t)--m->npending * sizeof *m->pending);
+            m->in_free[m->nin_free++] = p.index;
+            m->owed |= 1u << MOVIE_EV_INPUT;
+            m->mc_active = 1;
+            if (p.flags & MOVIE_FLAG_EOS) m->eos_in = 1;
+            free(m->mc_packet); m->mc_packet = NULL; m->mc_packet_len = 0; m->mc_prepared = 0;
+        }
+        if (slot >= 0) {
+            if (result > 0 && bytes > 0) {
+                if (!m->format_sent) { m->format_sent = 1; m->owed |= 1u << MOVIE_EV_FORMAT; }
+                if (m->mf_is_aac) {
+                    m->aac_rate = m->mc.rate; m->aac_ch = m->mc.ch;
+                    m->out_bytes[slot] = bytes;
+                    m->ready[m->nready++] = (Ready){slot, 0, pts};
+                    m->st.handed++;
+                    m->owed |= 1u << MOVIE_EV_OUTPUT;
+                } else push_decoded(m, slot, 0, pts, bytes);
+                m->st.frames++;
+            } else m->out_held[slot] = 0;
+        }
+        if (result > 0 && (flags & MOVIE_FLAG_EOS)) {
+            m->mc_done = 1;
+            m->mc_eos_pending = 1;
+            m->mc_eos_pts = pts;
+        }
+        if (failed) {
+            m->mc_broken = 1;
+            m->last_error = ST_ERROR;
+            m->st.errors++;
+            m->owed |= 1u << MOVIE_EV_ERROR;
+            rt_log("movie: Android codec failure (%s)", m->mf_is_aac ? "AAC" : m->mf_is_avc ? "AVC" : "VP9");
+        } else if (!submitted && !result) plat_cond_wait_ms(&m->work, &m->mu, 5);
+    }
+    plat_mutex_unlock(&m->mu);
+}
+#endif
+
 // With m->mu held: invalidate a decode in flight and wait for the worker to leave it. Returns whether the calling guest
 // thread gave its core up; the caller calls kern_core_back after releasing m->mu.
 static int quiesce(Movie *m) {
     int away = 0;
+#ifdef __ANDROID__
+    m->mc_paused = 1;
+#endif
     m->gen++;
     while (m->busy) {
         if (!away) away = kern_core_away();
@@ -1066,6 +1270,10 @@ static int quiesce(Movie *m) {
     return away;
 }
 static void unlock_back(Movie *m, int away) {
+#ifdef __ANDROID__
+    m->mc_paused = 0;
+    plat_cond_signal(&m->work);
+#endif
     plat_mutex_unlock(&m->mu);
     kern_core_back(&away);
 }
@@ -1077,14 +1285,25 @@ static void reset_queues(Movie *m) {
     m->npending = m->nready = m->ndecoded = 0;
     m->eos_in = 0;
     m->t0 = 0;
+#ifdef __ANDROID__
+    free(m->mc_packet); m->mc_packet = NULL; m->mc_packet_len = 0; m->mc_prepared = 0;
+    m->mc_active = m->mc_done = m->mc_eos_pending = 0;
+#endif
 }
 static void release_codec(Movie *m) {   // m->mu held, worker quiesced
+#ifdef __ANDROID__
+    mc_close(&m->mc);
+    m->mc_live = m->mc_broken = 0;
+    free(m->mf_seq); m->mf_seq = NULL; m->mf_seq_len = m->mf_seq_cap = 0;
+    m->mf_have_sps = m->mf_have_pps = 0;
+#else
     if (m->vpx_live) {
         vpx_codec_destroy(&m->vpx);
         m->vpx_live = 0;
     }
     mf_close(m);
     aac_close(m);
+#endif
     for (int i = 0; i < IN_BUFS; i++) {
         if (m->in[i]) mem_kernel_free(m->in[i], IN_CAP);
         m->in[i] = NULL;
@@ -1182,7 +1401,12 @@ int movie_quiet(uint64_t obj) {
     Movie *m = find(obj);
     if (!m) return 1;
     plat_mutex_lock_shared(&m->mu);
+#ifdef __ANDROID__
+    int q = !m->busy && !(m->started && !m->mc_paused && !m->mc_broken &&
+            (m->npending || m->mc_eos_pending || (m->mc_active && !m->mc_done && free_out(m) >= 0)));
+#else
     int q = !m->busy && !(m->started && (m->vpx_live || m->mf_live || m->mf_is_aac) && m->npending && can_take(m, &m->pending[0]));
+#endif
     plat_mutex_unlock_shared(&m->mu);
     return q;
 }
@@ -1224,8 +1448,12 @@ static void ov_ctor(Cpu *c) {
     plat_mutex_unlock(&g_lock);
     ST64(obj, G.vptr);
     ST64(obj + 8, U(m));
+#ifdef __ANDROID__
+    rt_log("movie: Android MediaCodec decoder type %d output format %d", type, format);
+#else
     rt_log("movie: %s decoder %#llx on the host (%s), type %d output format %d", stub ? "stub" : type == MOVIE_TYPE_AVC ? "AVC" : type == MOVIE_TYPE_AAC ? "AAC" : "VP9",
            (unsigned long long)obj, stub ? "skipped, no decoding" : m->mf_is_aac ? "Media Foundation (ADTS)" : type == MOVIE_TYPE_AVC ? "Media Foundation" : vpx_codec_version_str(), type, format);
+#endif
 }
 
 static void destroy(Cpu *c, uint64_t obj) {
@@ -1317,6 +1545,10 @@ static void ov_configure(Cpu *c) {
         m->aac_freq_idx = aac_freq_idx(m->aac_rate);
         m->aac_profile = 2;
         m->aac_smc_done = 0;
+#ifdef __ANDROID__
+        m->mc_aac_rate = m->aac_rate; m->mc_aac_ch = m->aac_ch;
+        m->mc_aac_freq_idx = m->aac_freq_idx; m->mc_aac_smc_done = 0;
+#endif
         for (int i = 0; i < IN_BUFS; i++) m->in[i] = mem_kernel_alloc(IN_CAP, 0x1000);
         for (int i = 0; i < OUT_BUFS; i++)
             if (!(m->out[i] = malloc(AAC_PCM_CAP))) rt_fatal("movie: output buffers");
@@ -1325,7 +1557,7 @@ static void ov_configure(Cpu *c) {
         m->configured = 1;
         m->last_error = 0;
         unlock_back(m, away);
-        rt_log("movie: configured AAC audio %d Hz x%d (mime %s)", m->aac_rate, m->aac_ch, mime ? mime : "(none)");
+        rt_log("movie: configured AAC audio %d Hz x%d (mime %s)", rate > 0 ? rate : 48000, ch > 0 ? ch : 2, mime ? mime : "(none)");
         ret_x(c, ST_OK);
         return;
     }
@@ -1352,9 +1584,11 @@ static void ov_configure(Cpu *c) {
     m->w = w;
     m->h = h;
     m->mf_is_avc = mime && !strcmp(mime, "video/avc");
+#ifndef __ANDROID__
     if (m->mf_is_avc) {
         if (!mf_open(m)) rt_fatal("movie: H.264 MFT creation");
     } else if (!vpx_open(m)) rt_fatal("movie: libvpx VP9 decoder initialisation");
+#endif
     if (m->mf_is_avc && !mf_hint_avc(m))
         rt_log("movie: no avcC seen for the open movie yet; the SPS/PPS are collected from the stream instead");
     for (int i = 0; i < IN_BUFS; i++) m->in[i] = mem_kernel_alloc(IN_CAP, 0x1000);
@@ -1365,8 +1599,12 @@ static void ov_configure(Cpu *c) {
     m->configured = 1;
     m->last_error = 0;
     unlock_back(m, away);
+#ifdef __ANDROID__
+    rt_log("movie: configured Android %dx%d %s", w, h, m->mf_is_avc ? "AVC" : "VP9");
+#else
     rt_log("movie: configured %dx%d %s, %d input buffers of %d KiB, %d output frames of %d bytes", w, h, m->mf_is_avc ? "AVC (Media Foundation)" : "VP9", IN_BUFS,
            IN_CAP >> 10, OUT_BUFS, frame_bytes(m));
+#endif
     ret_x(c, ST_OK);
 }
 
@@ -1468,9 +1706,20 @@ static void ov_flush(Cpu *c) {
     plat_mutex_lock(&m->mu);
     int away = quiesce(m);
     if (m->configured) {
+#ifdef __ANDROID__
+        if (m->mc_live && !mc_flush(&m->mc)) {
+            m->mc_broken = 1;
+            m->last_error = ST_ERROR;
+            unlock_back(m, away);
+            ret_x(c, ST_ERROR);
+            return;
+        }
+        m->mc_broken = 0;
+#else
         vpx_codec_destroy(&m->vpx);
         m->vpx_live = 0;
         if (!vpx_open(m)) rt_fatal("movie: libvpx VP9 decoder re-initialisation");
+#endif
         reset_queues(m);
     }
     unlock_back(m, away);
@@ -1718,8 +1967,15 @@ static void ov_get_last_error(Cpu *c) {
 static int output_format(Cpu *c, Movie *m, int index, uint64_t md) {
     plat_mutex_lock_shared(&m->mu);
     int ok = index >= 0 && index < OUT_BUFS && m->out_held[index], w = m->w, h = m->h;
+#ifdef __ANDROID__
+    int is_aac = m->mf_is_aac, rate = m->aac_rate, ch = m->aac_ch;
+#endif
     plat_mutex_unlock_shared(&m->mu);
     if (!ok) return ST_ERROR;
+#ifdef __ANDROID__
+    if (is_aac) set_format_aac(c, rate, ch, md);
+    else
+#endif
     set_format(c, w, h, md);
     return ST_OK;
 }
