@@ -230,8 +230,10 @@ static int ensure_init(void) {
     VkCtx *c = vk_ctx();
     P.device = c->device;
     VkPhysicalDevicePushDescriptorPropertiesKHR pd = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
-    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pd};
-    vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    if (c->has_push_descriptor) {
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pd};
+        vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    }
     P.max_push = pd.maxPushDescriptors;
     P.indep = vk_caps.gpl;
     P.gpl = vk_caps.gpl;
@@ -241,8 +243,8 @@ static int ensure_init(void) {
     const char *ps = cfg_get("HAYA_PUSH_STAGE"), *vo = cfg_get("HAYA_VS_OUTS");
     P.push_stage = ps && !strcmp(ps, "fs") ? GFX_STAGE_FS : GFX_STAGE_VS;
     P.vs_outs_all = vo && !strcmp(vo, "all");
-    if (P.indep) rt_log("vk_pipeline: stage-independent layouts: vertex set 0, fragment set 1, %s set pushed; vertex outputs: %s",
-                        P.push_stage == GFX_STAGE_VS ? "vertex" : "fragment", P.vs_outs_all ? "all 32 locations" : "union of paired fragment inputs");
+    if (P.indep) rt_log("vk_pipeline: stage-independent layouts: vertex set 0, fragment set 1, push set: %s; vertex outputs: %s",
+                        c->has_push_descriptor ? (P.push_stage == GFX_STAGE_VS ? "vertex" : "fragment") : "disabled", P.vs_outs_all ? "all 32 locations" : "union of paired fragment inputs");
     // vk_device.c enables every feature the GPU reports in this chain, so the query tells what is enabled.
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT pvf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
@@ -267,7 +269,9 @@ static int ensure_init(void) {
     P.f_fill_non_solid = f2.features.fillModeNonSolid;
     P.f_dual_src = f2.features.dualSrcBlend;
 #define PROC(field, name) (P.field = (void *)vkGetDeviceProcAddr(c->device, name))
-    PROC(push, "vkCmdPushDescriptorSetKHR");
+    P.push = NULL;
+    P.tpl_push = NULL;
+    if (c->has_push_descriptor) PROC(push, "vkCmdPushDescriptorSetKHR");
     // Descriptor update templates (core 1.1; the push variant comes with VK_KHR_push_descriptor on 1.1): the driver
     // walks a layout prepared when the layout is made instead of parsing write structs every draw (DXVK does so for the
     // same reason). HAYA_DESC_TEMPLATE=0 keeps the write structs.
@@ -276,7 +280,7 @@ static int ensure_init(void) {
     } else if (c->props.apiVersion >= VK_API_VERSION_1_1 && PROC(tpl_create, "vkCreateDescriptorUpdateTemplate") &&
                PROC(tpl_destroy, "vkDestroyDescriptorUpdateTemplate") && PROC(tpl_update, "vkUpdateDescriptorSetWithTemplate")) {
         P.tpl = 1;
-        if (!PROC(tpl_push, "vkCmdPushDescriptorSetWithTemplateKHR"))
+        if (P.push && !PROC(tpl_push, "vkCmdPushDescriptorSetWithTemplateKHR"))
             rt_log("vk_pipeline: vkCmdPushDescriptorSetWithTemplateKHR missing: push sets are written with write structs");
     } else {
         rt_log("vk_pipeline: descriptor update templates unavailable: sets are written with write structs");
@@ -575,7 +579,8 @@ static int a2c_in_shader(const VkPipeState *s) { return s->ms.a2c && s->ms.a2c_d
 static int a2c_host(const VkPipeState *s) { return s->ms.a2c && !a2c_in_shader(s); }
 
 void vk_pipeline_answers(const VkPipeState *s, GfxShaderAnswers *vs, GfxShaderAnswers *fs) {
-    if (vs)
+    if (vs) {
+        vs->depth_minus_w = s->depth_minus_w && !vk_ctx()->has_depth_clip_control;
         for (int i = 0; i < 16; i++) {
             va_st a;
             memcpy(&a, &s->vattr[i], sizeof a);
@@ -583,6 +588,7 @@ void vk_pipeline_answers(const VkPipeState *s, GfxShaderAnswers *vs, GfxShaderAn
             if (a.fmt) vk_vertex_format((int)a.fmt, &type);
             vs->attr_type[i] = (uint8_t)type;
         }
+    }
     if (fs) {
         for (int i = 0; i < 8; i++) {
             VkFormat f = target_format(s->color_fmt[i], NULL, NULL);
@@ -1077,7 +1083,7 @@ static Layout *layout_get(Bindings *B) {
     if (!l) return NULL;
     l->hash = h, l->n = B->n;
     memcpy(l->b, B->b, B->n * sizeof *B->b);
-    l->push = total <= (int64_t)P.max_push;
+    l->push = P.push && total <= (int64_t)P.max_push;
     VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                           .flags = l->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
                                           .bindingCount = l->n, .pBindings = l->b};
@@ -1123,8 +1129,8 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
     if (!l) return NULL;
     l->hash = h, l->n = n, l->n0 = n0;
     memcpy(l->b, B->b, n * sizeof *B->b);
-    l->push = P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
-    l->push1 = P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
+    l->push = P.push && P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
+    l->push1 = P.push && P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
     VkDescriptorSetLayoutCreateInfo s0 = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                           .flags = l->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
                                           .bindingCount = n0, .pBindings = l->b};
@@ -1433,7 +1439,8 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
                                                  .topology = class_base[k->topo_class]};
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                            .pNext = k->minus_w && vk_ctx()->has_depth_clip_control ? &clip : NULL};
     // NVN's default is the last vertex (SetProvokingVertexMode, nvn_ext.c); Vulkan's is the first.
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
@@ -1550,7 +1557,8 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
                                                  .topology = class_base[k->topo_class]};
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                            .pNext = k->minus_w && vk_ctx()->has_depth_clip_control ? &clip : NULL};
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
         .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};

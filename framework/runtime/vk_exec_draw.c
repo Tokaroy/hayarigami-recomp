@@ -1984,6 +1984,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         return 0;
     }
     if (!ex->prog) return warn_once(W_PROGRAM, "a draw without a bound program is skipped"), 0;
+    ex->pipe.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
     int has_vs, has_fs, vs_wait = 0, fs_wait = 0, memo = shader_memo_on();
     const GfxShader *vs, *fs;
     uint32_t gen = memo ? vk_texture_slots_gen() : 0;   // before shader_for, whose lookups may bump it
@@ -2023,7 +2024,6 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     s.vs = vs, s.fs = fs;
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
-    s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
     s.y_flip = 1;
     s.prim_restart = (uint8_t)(restart != 0);
     const VkPipeInfo *info = NULL;

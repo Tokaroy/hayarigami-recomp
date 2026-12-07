@@ -21,6 +21,8 @@ int vk_dlss_bind(void *device, void *instance, void *phys, unsigned gfx_family, 
 }
 int vk_dlss_available(void) { return 0; }
 int vk_dlss_dlaa(void) { return 0; }
+int vk_dlss_fg_on(void) { return 0; }
+void vk_dlss_fg_tick(void) {}
 void *vk_dlss_proc(const char *name) {
     (void)name;
     return NULL;
