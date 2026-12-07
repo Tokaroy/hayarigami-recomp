@@ -70,9 +70,12 @@ void rt_sha256(const void *p, size_t n, uint8_t out[32]);   // BCrypt; fatal if 
 
 // ---- guest address map (fixed part)
 #define RT_ADDRESS_LIMIT (1ull << 39)
-#define RT_KERNEL_BASE 0x7010000000ull
+// Android's linker maps its own libraries across 0x7010000000-0x7021000000 and reserves a CFI shadow over the module
+// window, so the synthetic windows sit far above both: a module window there can never be reserved (memory.c drops the
+// linker's shadow over the span it needs, and nothing named is ever touched).
+#define RT_KERNEL_BASE 0x7100000000ull
 #define RT_KERNEL_SIZE 0x10000000ull
-#define RT_HOSTFN_BASE 0x7020000000ull
+#define RT_HOSTFN_BASE 0x7120000000ull
 #define RT_HOSTFN_SIZE 0x100000ull
 
 // ---- AAPCS64 argument access for host functions (section 2.2)
@@ -124,7 +127,7 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...);         // host -> guest, sec
                                                            // as uint64_t: cast every argument. Seals the dispatch
                                                            // table on first use. Sets x30 = RT_RET_HOST, restores
                                                            // x30 and pc, returns x0. Does not touch sp
-#define RT_RET_HOST 0x70200ff000ull                        // x30 sentinel inside the host-function window; a jump to
+#define RT_RET_HOST (RT_HOSTFN_BASE + RT_HOSTFN_SIZE - 0x1000ull)                        // x30 sentinel inside the host-function window; a jump to
                                                            // it is a named fatal
 
 // ---- guest memory (memory.c)

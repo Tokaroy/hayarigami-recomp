@@ -31,6 +31,9 @@
 
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_messagebox.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 #include "platform.h"
 
@@ -81,6 +84,11 @@ struct PlatThread {
     PlatThreadFn fn;
     void *arg;
     volatile int32_t tid;   // the kernel's id once the thread runs, for plat_thread_set_priority
+#ifdef __ANDROID__
+    PlatMutex done_lock;
+    PlatCond done_cond;
+    int done;
+#endif
     char name[16];          // the kernel keeps 15 characters
 };
 
@@ -102,6 +110,12 @@ static void *thread_main(void *p) {
     __atomic_store_n(&t->tid, (int32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
     t->fn(t->arg);
+#ifdef __ANDROID__
+    plat_mutex_lock(&t->done_lock);
+    t->done = 1;
+    plat_cond_signal(&t->done_cond);
+    plat_mutex_unlock(&t->done_lock);
+#endif
     return NULL;
 }
 
@@ -202,12 +216,21 @@ static void intr_handler(int sig, siginfo_t *si, void *uc) {
     PlatIntr *t = intr_me;
     ucontext_t *u = uc;
     if (!t) return;
+#ifdef __aarch64__
+    t->rip = u->uc_mcontext.pc;
+    t->rsp = u->uc_mcontext.sp;
+#else
     t->rip = (uint64_t)u->uc_mcontext.gregs[REG_RIP];
     t->rsp = (uint64_t)u->uc_mcontext.gregs[REG_RSP];
+#endif
     int32_t req = INTR_REQ;
     if (!__atomic_compare_exchange_n(&t->state, &req, INTR_STOPPED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != INTR_GO) plat_pause();
+#ifdef __aarch64__
+    if (t->to) u->uc_mcontext.pc = t->to;
+#else
     if (t->to) u->uc_mcontext.gregs[REG_RIP] = (greg_t)t->to;
+#endif
     __atomic_store_n(&t->state, INTR_IDLE, __ATOMIC_RELEASE);
 }
 
@@ -277,6 +300,53 @@ struct PlatFiber {
 
 void plat_fiber_swap(void **save, void *load);
 void plat_fiber_entry(void);
+#ifdef __aarch64__
+// AAPCS64: x19-x30 and the low 64 bits of v8-v15 survive calls. Preserve FPCR and FPSR per fiber.
+__asm__(".text\n"
+        ".globl plat_fiber_swap\n"
+        ".type plat_fiber_swap, %function\n"
+        "plat_fiber_swap:\n"
+        "    sub sp, sp, #176\n"
+        "    stp x19, x20, [sp, #0]\n"
+        "    stp x21, x22, [sp, #16]\n"
+        "    stp x23, x24, [sp, #32]\n"
+        "    stp x25, x26, [sp, #48]\n"
+        "    stp x27, x28, [sp, #64]\n"
+        "    stp x29, x30, [sp, #80]\n"
+        "    stp d8, d9, [sp, #96]\n"
+        "    stp d10, d11, [sp, #112]\n"
+        "    stp d12, d13, [sp, #128]\n"
+        "    stp d14, d15, [sp, #144]\n"
+        "    mrs x2, fpcr\n"
+        "    mrs x3, fpsr\n"
+        "    stp x2, x3, [sp, #160]\n"
+        "    mov x2, sp\n"
+        "    str x2, [x0]\n"
+        "    mov sp, x1\n"
+        "    ldp x2, x3, [sp, #160]\n"
+        "    msr fpcr, x2\n"
+        "    msr fpsr, x3\n"
+        "    ldp d14, d15, [sp, #144]\n"
+        "    ldp d12, d13, [sp, #128]\n"
+        "    ldp d10, d11, [sp, #112]\n"
+        "    ldp d8, d9, [sp, #96]\n"
+        "    ldp x29, x30, [sp, #80]\n"
+        "    ldp x27, x28, [sp, #64]\n"
+        "    ldp x25, x26, [sp, #48]\n"
+        "    ldp x23, x24, [sp, #32]\n"
+        "    ldp x21, x22, [sp, #16]\n"
+        "    ldp x19, x20, [sp, #0]\n"
+        "    add sp, sp, #176\n"
+        "    ret\n"
+        ".size plat_fiber_swap, .-plat_fiber_swap\n"
+        ".globl plat_fiber_entry\n"
+        ".type plat_fiber_entry, %function\n"
+        "plat_fiber_entry:\n"
+        "    mov x0, x20\n"
+        "    blr x19\n"
+        "    brk #0\n"
+        ".size plat_fiber_entry, .-plat_fiber_entry\n");
+#else
 __asm__(".text\n"
         ".globl plat_fiber_swap\n"
         ".type plat_fiber_swap, @function\n"
@@ -314,6 +384,7 @@ __asm__(".text\n"
         "    callq *%r12\n"
         "    ud2\n"
         ".size plat_fiber_entry, .-plat_fiber_entry\n");
+#endif
 
 static __thread PlatFiber *fiber_cur;
 static __thread PlatFiber fiber_own;
@@ -335,9 +406,21 @@ PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
         free(f);
         return NULL;
     }
-    mprotect(m, 4096, PROT_NONE);
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || stack <= (size_t)page + 176 || mprotect(m, (size_t)page, PROT_NONE)) {
+        munmap(m, stack);
+        free(f);
+        return NULL;
+    }
     f->stack = m, f->size = stack;
     uint64_t *top = (uint64_t *)(((uintptr_t)m + stack) & ~(uintptr_t)15);
+#ifdef __aarch64__
+    uint64_t *sp = top - 22;
+    memset(sp, 0, 176);
+    sp[0] = (uintptr_t)fn;                // x19
+    sp[1] = (uintptr_t)arg;               // x20
+    sp[11] = (uintptr_t)plat_fiber_entry; // x30
+#else
     // fiber_entry starts with the stack pointer 16-aligned as its call needs, so fn enters as the ABI says: code the
     // compiler built for an aligned stack (vmovaps on a stack slot) faults otherwise.
     uint64_t *sp = top - 11;   // fpu state (2 words), r15, r14, r13, r12, rbx, rbp, return address, 2 words of padding
@@ -349,6 +432,7 @@ PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
     sp[6] = sp[7] = 0;         // rbx, rbp
     sp[8] = (uint64_t)(uintptr_t)plat_fiber_entry;
     sp[9] = sp[10] = 0;
+#endif
     f->sp = sp;
     return f;
 }
@@ -377,12 +461,26 @@ void plat_thread_join(PlatThread *t) {
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+#ifdef __ANDROID__
+    uint64_t start = plat_now_ns();
+    plat_mutex_lock(&t->done_lock);
+    while (!t->done) {
+        uint64_t elapsed = plat_now_ns() - start;
+        if (elapsed >= ns) break;
+        plat_cond_wait_ns(&t->done_cond, &t->done_lock, ns - elapsed);
+    }
+    int done = t->done;
+    plat_mutex_unlock(&t->done_lock);
+    if (!done) return 0;
+    plat_thread_join(t);
+#else
     struct timespec at;
     clock_gettime(CLOCK_REALTIME, &at);   // pthread_timedjoin_np takes a CLOCK_REALTIME deadline
     uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
     free(t);
+#endif
     return 1;
 }
 
@@ -390,13 +488,22 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
 void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
 
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
-    pthread_t th = t ? t->t : pthread_self();
     cpu_set_t old, set;
+#ifdef __ANDROID__
+    pid_t tid = t ? __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) : 0;
+    if ((t && !tid) || sched_getaffinity(tid, sizeof old, &old)) return 0;
+#else
+    pthread_t th = t ? t->t : pthread_self();
     if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
+#endif
     CPU_ZERO(&set);
     for (int i = 0; i < 64; i++)
         if (mask >> i & 1) CPU_SET(i, &set);
+#ifdef __ANDROID__
+    if (sched_setaffinity(tid, sizeof set, &set)) return 0;
+#else
     if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;
+#endif
     uint64_t prev = 0;
     for (int i = 0; i < 64; i++)
         if (CPU_ISSET(i, &old)) prev |= 1ull << i;
@@ -790,26 +897,35 @@ int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name,
 //
 // Write watch: a userfaultfd in asynchronous write-protect mode (Linux 6.7) over the watched reservations. The kernel
 // clears a page's protection on the first write without a round trip to us, and PAGEMAP_SCAN lists the pages whose
-// protection was cleared and protects them again. Without it (an older kernel), plat_mem_written reports the ranges as
-// untracked and the back end uploads them in full.
+// protection was cleared and protects them again. Without it (older kernel or restricted Android userfaultfd), pages
+// start read-only: the first write faults and marks the page dirty; plat_mem_written reports and protects it again.
 
 #define PG 4096ull
 #define PS_LIMIT (1ull << 39)
-enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
+enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW, PS_SREAD, PS_SDIRTY, PS_DIRTY = 0x80 };   // PS_NONE.. are committed
+#define PS_BASE(v) ((uint8_t)((v) & 0x7f))
 static uint8_t *pstate;
 static int ww_fd = -1, pm_fd = -1;   // userfaultfd and /proc/self/pagemap; -1 when write watch is unavailable
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
+typedef struct { uint64_t lo, hi; } WatchRange;
+static WatchRange soft_ranges[8];   // watched reservations using the page-fault fallback (the guest has two)
+static int n_soft_ranges;
 
 static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
     if (addr < PS_LIMIT) memset(pstate + addr / PG, v, (size_t)((n + PG - 1) / PG));
 }
+
+// SDIRTY implies dirty for a writable watched page; PS_DIRTY preserves a pending write across READ/NONE.
+static int soft_dirty(uint8_t v) { return (v & PS_DIRTY) || PS_BASE(v) == PS_RW || PS_BASE(v) == PS_SDIRTY; }
+static uint8_t soft_reset_state(uint8_t v) { return PS_BASE(v) == PS_NONE ? PS_NONE : PS_SREAD; }
+static int soft_reset_prot(uint8_t v) { return PS_BASE(v) == PS_NONE ? PROT_NONE : PROT_READ; }
 
 static void ww_open(void) {
     int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
     struct uffdio_api api = {.api = UFFD_API,
                              .features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED};
     if (fd < 0 || ioctl(fd, UFFDIO_API, &api)) {
-        fprintf(stderr, "platform: no asynchronous userfaultfd write protection (%s): written memory is not tracked\n",
+        fprintf(stderr, "platform: no asynchronous userfaultfd write protection (%s): using software page-fault tracking\n",
                 strerror(errno));
         if (fd >= 0) close(fd);
         return;
@@ -822,13 +938,33 @@ static void ww_open(void) {
     ww_fd = fd;
 }
 
+static int soft_forced(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("HAYA_SOFT_WATCH") != NULL;   // offline probe of the fallback on a newer kernel
+    return on;
+}
+
+static int soft_page_watched(uint64_t a) {
+    for (int i = 0; i < n_soft_ranges; i++)
+        if (a >= soft_ranges[i].lo && a < soft_ranges[i].hi) return 1;
+    return 0;
+}
+
+static int soft_range_watched(uint64_t a, uint64_t n) {
+    for (int i = 0; i < n_soft_ranges; i++)
+        if (a >= soft_ranges[i].lo && n <= soft_ranges[i].hi - a && a + n <= soft_ranges[i].hi) return 1;
+    return 0;
+}
+
+int plat_mem_software_watch(void) { return ww_fd < 0 && n_soft_ranges > 0; }
+
 int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     plat_mutex_lock(&vm_lock);
     if (!pstate) {
         void *p = mmap(NULL, PS_LIMIT / PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         pstate = p == MAP_FAILED ? NULL : p;
     }
-    if (watch && ww_fd < 0 && pm_fd < 0) ww_open();
+    if (watch && !soft_forced() && ww_fd < 0 && pm_fd < 0) ww_open();
     void *p = pstate && addr + n <= PS_LIMIT
                   ? mmap((void *)(uintptr_t)addr, n, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0)
@@ -840,10 +976,14 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
         // Transparent huge pages would populate (and count as written) 2 MiB at the first write of one page; writes are
         // tracked per 4 KiB page, as on Windows.
         if (watch) madvise(p, n, MADV_NOHUGEPAGE);
-        struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
-        if (watch && ww_fd >= 0 && ioctl(ww_fd, UFFDIO_REGISTER, &reg))
-            fprintf(stderr, "platform: write watch over %#llx+%#llx failed (%s)\n", (unsigned long long)addr,
-                    (unsigned long long)n, strerror(errno));
+        if (watch && ww_fd >= 0) {
+            struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
+            if (ioctl(ww_fd, UFFDIO_REGISTER, &reg))
+                fprintf(stderr, "platform: write watch over %#llx+%#llx failed (%s)\n", (unsigned long long)addr,
+                        (unsigned long long)n, strerror(errno));
+        } else if (watch && n_soft_ranges < (int)(sizeof soft_ranges / sizeof *soft_ranges)) {
+            soft_ranges[n_soft_ranges++] = (WatchRange){addr, addr + n};
+        }
     }
     plat_mutex_unlock(&vm_lock);
     return ok;
@@ -855,39 +995,138 @@ void *plat_mem_alloc(size_t n) {
 }
 
 int plat_mem_commit(uint64_t addr, size_t n) {
-    if (mprotect((void *)(uintptr_t)addr, n, PROT_READ | PROT_WRITE)) return 0;
-    ps_set(addr, n, PS_RW);
+    plat_mutex_lock(&vm_lock);
+    if (mprotect((void *)(uintptr_t)addr, n, PROT_READ | PROT_WRITE)) {
+        plat_mutex_unlock(&vm_lock);
+        return 0;
+    }
+    ps_set(addr, n, soft_range_watched(addr, n) ? PS_SDIRTY : PS_RW);   // a new committed page counts as written
+    plat_mutex_unlock(&vm_lock);
     return 1;
 }
 
 int plat_mem_decommit(uint64_t addr, uint64_t n) {
-    if (madvise((void *)(uintptr_t)addr, n, MADV_DONTNEED) || mprotect((void *)(uintptr_t)addr, n, PROT_NONE)) return 0;
+    plat_mutex_lock(&vm_lock);
+    if (madvise((void *)(uintptr_t)addr, n, MADV_DONTNEED) || mprotect((void *)(uintptr_t)addr, n, PROT_NONE)) {
+        plat_mutex_unlock(&vm_lock);
+        return 0;
+    }
     ps_set(addr, n, PS_RESERVED);
+    plat_mutex_unlock(&vm_lock);
     return 1;
 }
 
 int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     int p = prot == PLAT_PROT_RW ? PROT_READ | PROT_WRITE : prot == PLAT_PROT_READ ? PROT_READ : PROT_NONE;
-    if (mprotect((void *)(uintptr_t)addr, n, p)) return 0;
-    ps_set(addr, n, (uint8_t)(PS_NONE + prot));
+    plat_mutex_lock(&vm_lock);
+    if (mprotect((void *)(uintptr_t)addr, n, p)) {
+        plat_mutex_unlock(&vm_lock);
+        return 0;
+    }
+    if (!soft_range_watched(addr, n)) {
+        ps_set(addr, n, (uint8_t)(PS_NONE + prot));
+    } else if (prot == PLAT_PROT_RW) {
+        ps_set(addr, n, PS_SDIRTY);   // writable watched pages are conservatively dirty
+    } else {
+        uint8_t base = prot == PLAT_PROT_READ ? PS_SREAD : PS_NONE;
+        for (uint64_t at = addr; at < addr + n; at += PG)
+            pstate[at / PG] = base | (soft_dirty(pstate[at / PG]) ? PS_DIRTY : 0);
+    }
+    plat_mutex_unlock(&vm_lock);
     return 1;
 }
 
 int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
+    plat_mutex_lock(&vm_lock);
     if (!pstate || addr >= PS_LIMIT) {
         *end = limit;
+        plat_mutex_unlock(&vm_lock);
         return PLAT_MEM_FREE;
     }
     uint64_t lim = limit < PS_LIMIT ? limit : PS_LIMIT, i = addr / PG;
-    uint8_t v = pstate[i];
-    while ((i + 1) * PG < lim && pstate[i + 1] == v) i++;
+    uint8_t v = PS_BASE(pstate[i]);
+    while ((i + 1) * PG < lim && PS_BASE(pstate[i + 1]) == v) i++;
     *end = (i + 1) * PG < lim ? (i + 1) * PG : lim;
-    return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
+    int result = v == PS_SREAD ? PLAT_PROT_READ : v == PS_SDIRTY ? PLAT_PROT_RW
+                 : v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
+    plat_mutex_unlock(&vm_lock);
+    return result;
+}
+
+// mem_thaw before a read(2) or another kernel write: read-only software-watch pages would make the syscall fail.
+int plat_mem_write_enable(uint64_t addr, uint64_t n) {
+    if (!n || ww_fd >= 0 || !pstate || addr >= PS_LIMIT) return 1;
+    uint64_t at = addr & ~(PG - 1), end = (addr + n + PG - 1) & ~(PG - 1);
+    if (end > PS_LIMIT) end = PS_LIMIT;
+    int ok = 1;
+    plat_mutex_lock(&vm_lock);
+    while (at < end && ok) {
+        uint8_t v = PS_BASE(pstate[at / PG]);
+        if (v == PS_SREAD) {
+            uint64_t b = at + PG;
+            while (b < end && PS_BASE(pstate[b / PG]) == PS_SREAD) b += PG;
+            if (mprotect((void *)(uintptr_t)at, b - at, PROT_READ | PROT_WRITE)) ok = 0;
+            else ps_set(at, b - at, PS_SDIRTY);   // the kernel is about to write: report the range next time
+            at = b;
+        } else {
+            if (v == PS_RW && soft_page_watched(at)) pstate[at / PG] = PS_SDIRTY;
+            at += PG;
+        }
+    }
+    plat_mutex_unlock(&vm_lock);
+    return ok;
+}
+
+int plat_mem_soft_fault(uint64_t addr) {
+    if (!pstate || addr >= PS_LIMIT) return 0;
+    int ok = 0;
+    plat_mutex_lock(&vm_lock);
+    uint64_t a = addr & ~(PG - 1);
+    uint8_t state = PS_BASE(pstate[a / PG]);
+    // Another thread may have made the page writable before this fault got vm_lock.
+    if (state == PS_RW || state == PS_SDIRTY) {
+        ok = 1;
+    } else if (state == PS_SREAD && !mprotect((void *)(uintptr_t)a, PG, PROT_READ | PROT_WRITE)) {
+        pstate[a / PG] = PS_SDIRTY;
+        ok = 1;
+    }
+    plat_mutex_unlock(&vm_lock);
+    return ok;
+}
+
+static uint64_t soft_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+    uint64_t got = 0, end = addr + n;
+    plat_mutex_lock(&vm_lock);
+    if (!soft_range_watched(addr, n)) {
+        plat_mutex_unlock(&vm_lock);
+        return UINT64_MAX;
+    }
+    for (uint64_t at = addr; at < end && got < max;) {
+        uint8_t v = pstate[at / PG];
+        if (!soft_dirty(v)) { at += PG; continue; }
+        uint8_t target = soft_reset_state(v);
+        int prot = soft_reset_prot(v);
+        uint64_t b = at + PG;
+        while (b < end && got + (b - at) / PG < max) {
+            v = pstate[b / PG];
+            if (!soft_dirty(v) || soft_reset_state(v) != target) break;
+            b += PG;
+        }
+        if (reset && mprotect((void *)(uintptr_t)at, b - at, prot)) {
+            plat_mutex_unlock(&vm_lock);
+            return UINT64_MAX;
+        }
+        for (uint64_t p = at; p < b; p += PG) pages[got++] = p;
+        if (reset) ps_set(at, b - at, target);
+        at = b;
+    }
+    plat_mutex_unlock(&vm_lock);
+    return got;
 }
 
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
-    if (ww_fd < 0) return UINT64_MAX;
+    if (ww_fd < 0) return soft_written(addr, n, pages, max, reset);
     struct page_region r[256];
     uint64_t got = 0;
     for (uint64_t at = addr, end = addr + n; at < end && got < max;) {
@@ -920,16 +1159,38 @@ static void (*crash_fn)(const PlatCrash *c);
 
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
+    int access = -1;
+#ifdef __aarch64__
+    uintptr_t rip = u->uc_mcontext.pc;
+    // The kernel can omit ESR. Only retry a fault identified as a data write.
+    const unsigned char *records = u->uc_mcontext.__reserved;
+    for (size_t off = 0, size = sizeof u->uc_mcontext.__reserved; off + sizeof(struct _aarch64_ctx) <= size;) {
+        struct _aarch64_ctx head;
+        memcpy(&head, records + off, sizeof head);
+        if (!head.magic || head.size < sizeof head || head.size > size - off) break;
+        if (head.magic == ESR_MAGIC && head.size == sizeof(struct esr_context)) {
+            struct esr_context record;
+            memcpy(&record, records + off, sizeof record);
+            unsigned ec = (record.esr >> 26) & 63;
+            if (ec == 0x24 || ec == 0x25) access = (record.esr >> 6) & 1;
+            if (ec == 0x20 || ec == 0x21) access = 8;
+            break;
+        }
+        off += head.size;
+    }
+#else
     long err = u->uc_mcontext.gregs[REG_ERR];
-    if (sig == SIGSEGV && fault_hook && (err & 2) && fault_hook((uint64_t)(uintptr_t)si->si_addr)) return;
+    access = (err & 16) ? 8 : (err & 2) ? 1 : 0;
     uintptr_t rip = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+#endif
+    if (sig == SIGSEGV && fault_hook && access == 1 && fault_hook((uint64_t)(uintptr_t)si->si_addr)) return;
     Dl_info at, self;
     if (crash_fn && dladdr((void *)rip, &at) && dladdr((void *)plat_crash_hook, &self) && at.dli_fbase == self.dli_fbase) {
         PlatCrash c = {sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
                        : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
                        (uint32_t)sig, rip, rip - (uintptr_t)self.dli_fbase, -1, 0};
         if (sig == SIGSEGV || sig == SIGBUS)
-            c.access = (err & 16) ? 8 : (err & 2) ? 1 : 0, c.addr = (uint64_t)(uintptr_t)si->si_addr;
+            c.access = access, c.addr = (uint64_t)(uintptr_t)si->si_addr;
         crash_fn(&c);
     }
     signal(sig, SIG_DFL);   // returns into the faulting instruction, which faults again with the default action
@@ -1136,7 +1397,12 @@ int plat_file_fsync(PlatFile *f) { return fsync(fd_of(f)) == 0; }
 
 int plat_temp_dir(char *out, size_t cap) {
     const char *t = getenv("TMPDIR");
+#ifdef __ANDROID__
+    if (!t || !*t) t = SDL_GetAndroidInternalStoragePath();
+    if (!t || !*t) return 0;
+#else
     if (!t || !*t) t = "/tmp";
+#endif
     size_t n = strlen(t);
     while (n > 1 && t[n - 1] == '/') n--;
     return snprintf(out, cap, "%.*s", (int)n, t) < (int)cap;
@@ -1156,10 +1422,19 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
 }
 
 int plat_exe_path(char *out, size_t cap) {
+#ifdef __ANDROID__
+    // SDL hosts us in app_process; sibling data paths belong in the app private directory.
+    const char *dir = SDL_GetAndroidInternalStoragePath();
+    if (!cap || !dir || !*dir) return 0;
+    int n = snprintf(out, cap, "%s/haya", dir);
+    return n >= 0 && (size_t)n < cap;
+#else
+    if (cap < 2) return 0;
     ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     if (n <= 0 || (size_t)n >= cap - 1) return 0;
     out[n] = 0;
     return 1;
+#endif
 }
 
 size_t plat_getenv(const char *name, char *out, size_t cap) {

@@ -346,13 +346,17 @@ static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
 static uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
 static uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
+#if defined(__x86_64__) || defined(_M_X64)
 void kern_ap_stub(void);
+#endif
 
 static void ap_init(void) {
     if (g_ap >= 0) return;
     const char *e = cfg_value("HAYA_ASYNC_PREEMPT");
     g_ap = strcmp(e, "0") != 0;
+#if defined(__x86_64__) || defined(_M_X64)
     g_ap_int = g_ap && strcmp(e, "2") != 0;
+#endif
     if (g_ap) {
         RtModule m[16];
         int n = rt_linked_modules(m, 16);
@@ -363,8 +367,11 @@ static void ap_init(void) {
                 if (f < lo) lo = f;
                 if (f > hi) hi = f;
             }
-        const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
-                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
+        const uintptr_t host[] = {
+#if defined(__x86_64__) || defined(_M_X64)
+            (uintptr_t)kern_ap_stub,
+#endif
+            (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc, (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
         int bad = !n || lo >= hi;
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {
@@ -407,7 +414,7 @@ static int ap_disabled(const RtThread *t) { return g_ap > 0 && ap_tlr(t)[0]; }
 // in kern_ap_yield and jumps back to kern_ap_rip(), whose value it first stores in the return slot it reserved at
 // entry, so a stack walk sees the interrupted function as its caller. No ret: the jump keeps call/return pairs
 // balanced. The waiter never writes the owner's stack.
-#ifdef _WIN32
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
 __asm__(".text\n"
         ".globl kern_ap_stub\n"
         ".def kern_ap_stub; .scl 2; .type 32; .endef\n"
@@ -493,7 +500,7 @@ __asm__(".text\n"
         "    leaq 8(%rsp), %rsp\n"
         "    jmpq *-8(%rsp)\n"
         ".seh_endproc\n");
-#else
+#elif defined(__x86_64__)
 // The System V version: rsi and rdi are volatile there too, and the interrupted code may keep data in the 128 bytes
 // below its stack pointer (the red zone), so the return slot and the saves go below that. Without a red zone in the
 // way the slot is at entry - 136; the exit restores rsp to the entry value and jumps through the slot.
@@ -582,6 +589,11 @@ enum { AP_NONE, AP_RETRY, AP_SENT };
 // The waiter w interrupts its target owner if that runs top-level game code (holding G; the owner is stopped only
 // between plat_intr_stop and plat_intr_resume, during which nothing here takes a lock).
 static int ap_try(RtThread *w) {
+#if !defined(__x86_64__) && !defined(_M_X64)
+    // ponytail: cooperative checkpoints only until an ARM64 interrupted-context trampoline is available.
+    (void)w;
+    return AP_NONE;
+#else
     RtThread *o = w->target;
     if (!o || o->cur_core < 0 || !o->preempt) return AP_NONE;
     if (!o->hthr || o->ap_pending) return AP_RETRY;
@@ -630,6 +642,7 @@ static int ap_try(RtThread *w) {
                (unsigned long long)(o->ap_rip - plat_exe_base()), (unsigned long long)rsp, w->handle, w->prio);
     }
     return r;
+#endif
 }
 
 // ---- HAYA_CORE_DIAG=1: why ready threads wait for a virtual core, and for how long

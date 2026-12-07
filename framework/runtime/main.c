@@ -21,9 +21,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include "cfg.h"
 #include "host.h"
+#include "input_touch.h"
 #include "platform/platform.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -52,6 +56,11 @@ static size_t g_log_early_n;
 static uint64_t g_log_bytes;
 
 void rt_log_raw(const char *p, size_t n) {
+#ifdef __ANDROID__
+    // The launcher forwards stderr through a pipe, so a run that dies inside mem_init loses every line still in the
+    // pipe. logcat is written by the kernel and survives the process: split into lines there instead.
+    __android_log_write(ANDROID_LOG_INFO, "DSHGame", p);
+#endif
     fwrite(p, 1, n, stderr);
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
     if (state == LOG_EARLY) {
@@ -376,10 +385,12 @@ static volatile int host_probe_hits;
 static void host_probe(Cpu *c) { host_probe_hits++; c->x[0] = 42; }
 
 static void check_cpu(void) {
+#if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     int ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
     printf("cpu: x86-64-v3 (AVX2, FMA, BMI2) %s\n", ok ? "present" : "MISSING");
     CHECK(ok, "the lifted code is built for x86-64-v3");
+#endif
 }
 
 // Layout: ascending, no overlap, below 2^39, and inside the window mem_init reserved.
@@ -538,6 +549,9 @@ static int selftest(void) {
     float used, total, proc;
     plat_mem_info(&used, &total, &proc);
     if (proc >= 0) printf("process: working set %.0f MiB\n", proc);
+#ifdef __ANDROID__
+    CHECK(input_touch_selftest(), "touch: simultaneous buttons, sticks, D-pad and release");
+#endif
     printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

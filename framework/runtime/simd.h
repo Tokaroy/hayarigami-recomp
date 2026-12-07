@@ -5,12 +5,14 @@
 // first quiet NaN), FPCR.DN default NaN, FPCR.FZ flushing (inputs and pre-rounding-tiny results), FPCR.RMode
 // for arithmetic / conversions / FRINTX/I, saturating FP->int conversions, fused multiply-add, ARM estimate
 // tables. Not modelled: FPSR cumulative exception bits and QC, FPCR trap enables, FP16 arithmetic (ARMv8.2).
-// FPCR.AHP is honoured by the half-precision conversions. Host assumptions: IEEE binary32/64, MXCSR in
-// round-to-nearest outside the slow paths, with FTZ|DAZ equal to FPCR.FZ (cpu.h rt_fpcr_sync keeps it so); fma must be
-// correctly rounded (build x86 with -mfma).
+// FPCR.AHP is honoured by the half-precision conversions. Host assumptions: IEEE binary32/64, round-to-nearest
+// outside the slow paths, with denormal flushing equal to FPCR.FZ (cpu.h rt_fpcr_sync keeps it so).
+// FMA must be correctly rounded (build x86 with -mfma).
 #pragma once
 #include <fenv.h>
+#if !defined(__aarch64__)
 #include <immintrin.h>
+#endif
 #include <math.h>
 
 #include "cpu.h"
@@ -211,6 +213,16 @@ SI int simd_fe_mode(uint64_t fpcr) {
     return m[(fpcr >> 22) & 3];
 }
 
+#if defined(__aarch64__)
+// ARM's host and guest encode rounding alike. Leave FZ and other host controls alone.
+SI unsigned simd_rm_set_rc(uint64_t cur, unsigned rc) {
+    if ((cur & FPCR_RM) != rc) rt_set_fpcr((cur & ~(uint64_t)FPCR_RM) | rc);
+    return (unsigned)(cur & FPCR_RM);
+}
+SI unsigned simd_rm_enter(uint64_t fpcr) { return simd_rm_set_rc(rt_get_fpcr(), fpcr & FPCR_RM); }
+SI void simd_rm_rz(void) { simd_rm_set_rc(rt_get_fpcr(), FPCR_RM); }
+SI void simd_rm_leave(unsigned old) { simd_rm_set_rc(rt_get_fpcr(), old); }
+#else
 // MXCSR rounding control (bits 13-14) without fesetround's x87 + SSE double write; ldmxcsr only on change.
 #define SIMD_RC_MASK 0x6000u
 SI unsigned simd_rm_set_rc(unsigned cur, unsigned rc) {
@@ -229,8 +241,9 @@ SI void simd_rm_leave(unsigned old) {
     unsigned cur = _mm_getcsr();
     if ((cur & SIMD_RC_MASK) != (old & SIMD_RC_MASK)) _mm_setcsr((cur & ~SIMD_RC_MASK) | (old & SIMD_RC_MASK));
 }
+#endif
 
-// The thread's MXCSR mirrors the guest FPCR.FZ with RC = nearest whenever guest code runs (cpu.h rt_fpcr_sync), so
+// The thread's FP controls mirror guest FPCR.FZ with rounding set to nearest (cpu.h rt_fpcr_sync), so
 // plain host FP gives the ARM result unless FPCR.RMode asks for directed rounding, which the slow paths handle.
 SI int simd_directed(const Cpu *c) { return __builtin_expect((c->fpcr & FPCR_RM) != 0, 0); }
 

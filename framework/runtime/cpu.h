@@ -44,7 +44,16 @@ static inline uint64_t rt_get_fpcr(void) { uint64_t v; __asm__ volatile("mrs %0,
 static inline uint64_t rt_get_fpsr(void) { uint64_t v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)); return v; }
 static inline void rt_set_fpcr(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
 static inline void rt_set_fpsr(uint64_t v) { __asm__ volatile("msr fpsr, %0" :: "r"(v)); }
+#if defined(RECOMP_SIMD_C)
+// Portable SIMD keeps RMode in Cpu and changes hardware rounding only inside its slow paths.
+static inline void rt_fpcr_sync(const Cpu *c) {
+    uint64_t cur = rt_get_fpcr();
+    uint64_t want = (cur & ~(7ull << 22)) | (c->fpcr & (1ull << 24));
+    if (cur != want) rt_set_fpcr(want);
+}
+#else
 static inline void rt_fpcr_sync(const Cpu *c) { (void)c; }
+#endif
 #else
 // Host FP state is not the guest's here: code lifted with --simd=c keeps FPCR/FPSR in Cpu (c->fpcr, zeroed
 // with the Cpu), so the host-side reset in thread start-up has nothing to do.

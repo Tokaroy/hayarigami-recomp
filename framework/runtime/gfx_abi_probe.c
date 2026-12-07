@@ -41,6 +41,8 @@ _Static_assert(RT_GPU_VA_BASE >= RT_ADDRESS_LIMIT, "GPU address window overlaps 
 static void check_write_watch(void) {
     const RtGuestLayout *g = mem_layout();
     uint64_t heap = 0, pages[8], n;
+    int soft = plat_mem_software_watch();
+    printf("write-watch: %s\n", soft ? "software page-fault tracking" : "kernel asynchronous tracking");
     CHECK(mem_set_heap_size(0x200000, &heap) == 0 && heap == g->heap.base, "SetHeapSize 2 MiB");
     mem_written_pages(heap, 0x200000, pages, 8);   // drop whatever the commit itself marked
     volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)heap;
@@ -84,6 +86,24 @@ static void check_write_watch(void) {
     n = mem_written_pages(a, 0x4000, pages, 8);
     CHECK(n == 1 && pages[0] == a + 0x1000, "alias write: %llu pages reported (want 1)", (unsigned long long)n);
     CHECK(mem_written_pages(a, 0x4000, pages, 8) == 0, "alias: second call reported pages");
+
+    if (soft) {
+        // Frozen-region optimization belongs to the kernel path. The fallback must still let a kernel write through
+        // after mem_thaw, on both watched reservations, and report the touched pages once.
+        mem_thaw(heap + 0x6000, 0x1000);
+        p[0x6000] = 8;
+        n = mem_written_pages(heap, 0x200000, pages, 8);
+        CHECK(n == 1 && pages[0] == heap + 0x6000, "software mem_thaw heap write: %llu pages", (unsigned long long)n);
+        mem_thaw(a + 0x2000, 0x1000);
+        *(volatile uint8_t *)(uintptr_t)(a + 0x2000) = 9;
+        n = mem_written_pages(a, 0x4000, pages, 8);
+        CHECK(n == 1 && pages[0] == a + 0x2000, "software mem_thaw alias write: %llu pages", (unsigned long long)n);
+        CHECK(mem_unmap_physical(a, 0x4000) == 0, "UnmapPhysicalMemory after software watch");
+        CHECK(mem_written_pages(RT_KERNEL_BASE, 0x1000, pages, 8) == UINT64_MAX, "kernel region is not write-watched");
+        CHECK(mem_set_heap_size(0, &heap) == 0, "SetHeapSize 0 after software watch");
+        printf("write-watch: software fault, batching and mem_thaw checks passed\n");
+        return;
+    }
 
     // A region with reserved holes freezes its committed pages only, and a write thaws them without committing a hole.
     uint64_t ra = a & ~0x1fffffull;

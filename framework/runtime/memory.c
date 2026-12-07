@@ -17,6 +17,10 @@
 #include "platform/platform.h"
 
 #define PAGE 0x1000ull
+#include <errno.h>
+#ifdef __ANDROID__
+#include <sys/mman.h>
+#endif
 #define GiB (1ull << 30)
 #define LOW_SEARCH_FROM 0x100000000ull
 #define LOW_SIZE (6 * GiB)
@@ -118,6 +122,8 @@ static void thaw_range_locked(uint64_t a, uint64_t n, int why) {
 void mem_thaw(uint64_t a, uint64_t n) {
     plat_mutex_lock(&frz_lock);   // also when nothing is frozen: the hold keeps a read's buffer writable
     thaw_range_locked(a, n, 2);
+    if (!plat_mem_write_enable(a, n)) rt_fatal("memory: enabling a kernel write at %#llx+%#llx failed",
+                                               (unsigned long long)a, (unsigned long long)n);
     plat_mutex_unlock(&frz_lock);
 }
 
@@ -182,6 +188,7 @@ static int thaw_fault(uint64_t a) {
     thaw_locked(a >> FRZ_SHIFT, 1);
     plat_mutex_unlock(&frz_lock);
     if (was) return 1;
+    if (plat_mem_soft_fault(a)) return 1;
     uint64_t end;
     return plat_mem_state(a & ~(PAGE - 1), (a & ~(PAGE - 1)) + PAGE, &end) == PLAT_PROT_RW;
 }
@@ -211,6 +218,62 @@ static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
     if (!ok) rt_fatal("memory: protect %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
 }
 
+// Android's linker reserves a CFI shadow over the address space at start-up (a PROT_NONE anonymous mapping that
+// crosses RT_MAIN_BASE on arm64). Nothing here is built with CFI and the linker only fills shadow entries for the DSOs
+// it loads, so the part of that reservation inside the module window is ours to drop. Returns 1 when it dropped
+// something, so the caller retries; a named file mapping, or a committed page, is never touched.
+static int release_reservation(uint64_t lo, uint64_t hi) {
+#ifdef __ANDROID__
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return 0;
+    int dropped = 0;
+    char line[512];
+    while (fgets(line, sizeof line, m)) {
+        unsigned long long a = 0, b = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &a, &b, perms) != 3 || strcmp(perms, "---p")) continue;
+        if (!strstr(line, "[anon:cfi shadow]")) continue;
+        uint64_t s = a > lo ? a : lo, e = b < hi ? b : hi;
+        if (s >= e) continue;
+        if (!munmap((void *)(uintptr_t)s, e - s)) {
+            rt_logf("memory: dropped the CFI shadow over %#llx+%#llx\n", (unsigned long long)s, (unsigned long long)(e - s));
+            dropped = 1;
+        }
+    }
+    fclose(m);
+    return dropped;
+#else
+    (void)lo;
+    (void)hi;
+    return 0;
+#endif
+}
+
+static int fixed_mod, fixed_kernel, fixed_hostfn;
+
+static int reserve_fixed(void) {
+    mods_lo = RT_MAIN_BASE;
+    mods_hi = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, 0x10000);
+    if (mods_hi > RT_KERNEL_BASE) rt_fatal("memory: modules end at %#llx, inside the kernel region",
+                                           (unsigned long long)mods_hi);
+    if (!fixed_mod) {
+        fixed_mod = reserve_at(mods_lo, mods_hi - mods_lo, 0);
+        if (!fixed_mod) {
+            release_reservation(mods_lo, mods_hi);
+            fixed_mod = reserve_at(mods_lo, mods_hi - mods_lo, 0);
+        }
+    }
+    if (!fixed_kernel) fixed_kernel = reserve_at(RT_KERNEL_BASE, RT_KERNEL_SIZE, 0);
+    if (!fixed_hostfn) fixed_hostfn = reserve_at(RT_HOSTFN_BASE, RT_HOSTFN_SIZE, 0);
+    return fixed_mod && fixed_kernel && fixed_hostfn;
+}
+
+#ifdef __ANDROID__
+__attribute__((constructor)) static void early_fixed_reservation(void) {
+    rt_logf("memory: early fixed reservation %s\n", reserve_fixed() ? "complete" : "incomplete");
+}
+#endif
+
 // The process is re-run when a region is taken: Windows places DLLs, heaps and thread stacks at random addresses,
 // and a fresh process gets a fresh layout.
 static void reexec_or_fail(const char *what) {
@@ -219,20 +282,31 @@ static void reexec_or_fail(const char *what) {
     if (n >= REEXEC_LIMIT) rt_fatal("memory: %s is not free after %d attempts", what, n);
     char buf[16];
     snprintf(buf, sizeof buf, "%d", n + 1);
+#ifdef __ANDROID__
+    rt_logf("memory: reexec requested for %s (attempt %d)\n", what, n + 1);
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (maps) {
+        char line[1024];
+        while (fgets(line, sizeof(line), maps)) {
+            unsigned long long a, b;
+            if (sscanf(line, "%llx-%llx", &a, &b) == 2 &&
+                ((a < mods_hi && b > mods_lo) || (a < RT_KERNEL_BASE + RT_KERNEL_SIZE && b > RT_KERNEL_BASE) ||
+                 (a < RT_HOSTFN_BASE + RT_HOSTFN_SIZE && b > RT_HOSTFN_BASE)))
+                rt_logf("memory: conflict map %s", line);
+        }
+        fclose(maps);
+    }
+#endif
     plat_setenv("HAYA_REEXEC", buf);
     plat_reexec();
 }
 
 void mem_init(void) {
     if (L.pool) return;
-    // Fixed window: modules, kernel region, host-function addresses.
-    mods_lo = RT_MAIN_BASE;
-    mods_hi = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, 0x10000);
-    if (mods_hi > RT_KERNEL_BASE) rt_fatal("memory: modules end at %#llx, inside the kernel region",
-                                           (unsigned long long)mods_hi);
-    if (!reserve_at(mods_lo, mods_hi - mods_lo, 0)) reexec_or_fail("the module window");
-    if (!reserve_at(RT_KERNEL_BASE, RT_KERNEL_SIZE, 0)) reexec_or_fail("the kernel region");
-    if (!reserve_at(RT_HOSTFN_BASE, RT_HOSTFN_SIZE, 0)) reexec_or_fail("the host-function window");
+    reserve_fixed();
+    if (!fixed_mod) reexec_or_fail("the module window");
+    if (!fixed_kernel) reexec_or_fail("the kernel region");
+    if (!fixed_hostfn) reexec_or_fail("the host-function window");
 
     // Stack and heap block, then the alias region above it, both searched below the module window.
     uint64_t low = 0, alias = 0;
