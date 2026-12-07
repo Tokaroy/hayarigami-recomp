@@ -14,6 +14,7 @@
 #include "input.h"
 #include "input_map.h"
 #include "input_sdl.h"
+#include "input_touch.h"
 #include "input_wsys.h"
 #include "platform/platform.h"
 
@@ -166,6 +167,7 @@ void input_sdl_idle(void) {
 }
 
 void input_sdl_event(const SDL_Event *e) {
+    input_touch_event(e);
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {

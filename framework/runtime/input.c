@@ -17,6 +17,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_touch.h"
 #include "input_wsys.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
@@ -542,6 +543,12 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             mouse_camera(k);
             pick(&sr[0], &sr[1], k[0], k[1]);
         }
+        uint64_t touch_buttons;
+        int32_t touch_left[2], touch_right[2];
+        input_touch_poll(&touch_buttons, touch_left, touch_right);
+        b |= touch_buttons;
+        pick(&sl[0], &sl[1], touch_left[0], touch_left[1]);
+        pick(&sr[0], &sr[1], touch_right[0], touch_right[1]);
     }
     script_apply(&b, sl, sr);
     rec_apply(b, sl, sr);
